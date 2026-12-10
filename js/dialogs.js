@@ -221,33 +221,36 @@ async function uploadFiles(fileList, targetFolderId) {
   var uploadedCount = 0;
 
   try {
-    for (var j = 0; j < fileItems.length; j++) {
-      if (_cancelSignal.cancelled) break;
-      if (j > 0 && j % 15 === 0) {
-        await new Promise(function(r) { setTimeout(r, 0); });
+    var batchTasks = fileItems.map(function(it) {
+      return {
+        file: it.file,
+        tId: it.tId,
+        driveId: targetDrive,
+        folderId: destFolder,
+        googleFolderId: null
+      };
+    });
+    var doneCount = 0;
+    var batchRes = await fastRunBatchUploads(batchTasks, {
+      onFileComplete: function(task, res) {
+        doneCount++;
+        if (res && res.ok) uploadedCount++;
+        if (window.TeleDriveMobileBg) {
+          var pct = Math.round(doneCount / fileItems.length * 100);
+          window.TeleDriveMobileBg.updateProgress({
+            percent: pct,
+            fileIndex: doneCount,
+            totalFiles: fileItems.length,
+            batchLoaded: doneCount,
+            batchTotal: fileItems.length,
+            speed: (res && res._speed) || 0,
+            etaSec: 0,
+            fileName: task.file.name
+          });
+        }
       }
-      var res = await uploadOne(fileItems[j].file, destFolder, fileItems[j].tId, null, targetDrive);
-      if (res && res.ok) {
-        uploadedCount++;
-      } else if (res && res.error && (res.error.includes('503') || res.error.includes('Server') || res.error.includes('busy') || res.error.includes('cooling'))) {
-        var st = $('upStatus');
-        if (st) st.textContent = 'Server cooling down (2.5s) before next file…';
-        await new Promise(function(r) { setTimeout(r, 2500); });
-      }
-      if (window.TeleDriveMobileBg) {
-        var pct = Math.round((j + 1) / fileItems.length * 100);
-        window.TeleDriveMobileBg.updateProgress({
-          percent: pct,
-          fileIndex: j + 1,
-          totalFiles: fileItems.length,
-          batchLoaded: j + 1,
-          batchTotal: fileItems.length,
-          speed: (res && res._speed) || 0,
-          etaSec: 0,
-          fileName: fileItems[j].file.name
-        });
-      }
-    }
+    });
+    uploadedCount = batchRes.uploadedCount;
     if (uploadedCount === fileItems.length) {
       try { localStorage.removeItem('td_active_batch'); } catch (e) { }
     } else {
@@ -717,10 +720,10 @@ async function processFolderFiles(files) {
   var skippedIds = [];
 
   try {
+    var folderTasks = [];
     for (var i = 0; i < fileItems.length; i++) {
       if (_cancelSignal.cancelled) break;
-      if (i > 0 && i % 15 === 0) {
-        // Yield to browser event loop so UI stays completely fluid
+      if (i > 0 && i % 40 === 0) {
         await new Promise(function(r) { setTimeout(r, 0); });
       }
       var item = fileItems[i];
@@ -728,13 +731,10 @@ async function processFolderFiles(files) {
       var relPath = file.webkitRelativePath || file.name;
       var parts = relPath.split('/');
       var parentAcc = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
-      // Resolve parentId — if parentAcc is set but the folder wasn't created, skip this file
-      // rather than dumping it into the wrong parent (tera root or browse folder).
       var parentId = null;
       if (parentAcc) {
         parentId = folderMap[parentAcc] || null;
         if (!parentId) {
-          // Folder creation failed and recovery also failed — skip this file.
           updateOverallBar('fail', 0);
           tmDone(item.tId, false);
           continue;
@@ -743,23 +743,18 @@ async function processFolderFiles(files) {
         parentId = _folderId || null;
       }
 
-      // Resolve parentGoogleId — look up in map, then DB, but NEVER fall back to curFolderObj
-      // (that would put the file in the wrong Google Drive folder).
       var parentGoogleId = null;
       if (parentAcc) {
         if (folderGoogleMap[parentAcc]) {
           parentGoogleId = folderGoogleMap[parentAcc];
         } else {
-          // Try to recover from DB using our local folderId
           var _pf = (S.db && S.db.folders || []).find(function(f) { return f.id === parentId; });
           if (_pf && _pf.googleFolderId) parentGoogleId = _pf.googleFolderId;
         }
-        // If still null, pass null — backend will use its own rootFolderId fallback (safer than wrong folder).
       } else {
         parentGoogleId = curFolderObj ? curFolderObj.googleFolderId : null;
       }
 
-      // Smart Resume & Deduplication in O(1) time
       var isAlreadyUploaded = existingFileSet.has((parentId || '') + '::' + file.name + '::' + file.size) ||
                               existingFileSet.has((parentId || '') + '::' + (file.name || '').toLowerCase().trim() + '::' + file.size);
       if (!isAlreadyUploaded && _dupAction === 'skip') {
@@ -773,7 +768,7 @@ async function processFolderFiles(files) {
       if (isAlreadyUploaded) {
         skippedCount++;
         skippedIds.push(item.tId);
-        updateOverallBar('skip', 0); // count skips toward total progress
+        updateOverallBar('skip', 0);
         if (skippedIds.length >= 25) {
           tmBatchDone(skippedIds);
           skippedIds = [];
@@ -784,28 +779,32 @@ async function processFolderFiles(files) {
         continue;
       }
 
-      if (skippedIds.length > 0) {
-        tmBatchDone(skippedIds);
-        skippedIds = [];
-      }
-
-      var res = await uploadOne(file, parentId, item.tId, parentGoogleId, batchDriveId);
-      if (res && res.ok) {
-        uploadedCount++;
-        updateOverallBar('upload', file.size);
-      } else {
-        updateOverallBar('fail', 0); // failed — still count toward progress
-        if (res && res.error && (res.error.includes('503') || res.error.includes('Server') || res.error.includes('busy') || res.error.includes('cooling'))) {
-          var st = $('upStatus');
-          if (st) st.textContent = 'Server cooling down (2.5s) before next item…';
-          await new Promise(function(r) { setTimeout(r, 2500); });
-        }
-      }
+      folderTasks.push({
+        file: file,
+        tId: item.tId,
+        driveId: batchDriveId,
+        folderId: parentId,
+        googleFolderId: parentGoogleId
+      });
     }
 
     if (skippedIds.length > 0) {
       tmBatchDone(skippedIds);
       skippedIds = [];
+    }
+
+    if (folderTasks.length > 0 && !_cancelSignal.cancelled) {
+      var batchRes = await fastRunBatchUploads(folderTasks, {
+        onFileComplete: function(task, res) {
+          if (res && res.ok) {
+            uploadedCount++;
+            updateOverallBar('upload', task.file.size);
+          } else {
+            updateOverallBar('fail', 0);
+          }
+        }
+      });
+      uploadedCount = batchRes.uploadedCount;
     }
 
     var failedCount = fileItems.length - skippedCount - uploadedCount;
@@ -874,15 +873,15 @@ async function generateLocalVideoThumbnail(file) {
         clearTimeout(timer);
         try {
           var canvas = document.createElement('canvas');
-          var w = video.videoWidth || 360;
-          var h = video.videoHeight || 200;
-          var maxDim = 360;
+          var w = video.videoWidth || 240;
+          var h = video.videoHeight || 160;
+          var maxDim = 240;
           var scale = Math.min(1, maxDim / Math.max(w, h));
           canvas.width = Math.round(w * scale);
           canvas.height = Math.round(h * scale);
           var ctx = canvas.getContext('2d');
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          var dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+          var dataUrl = canvas.toDataURL('image/jpeg', 0.72);
           URL.revokeObjectURL(objUrl);
           resolve(dataUrl);
         } catch (e) {
@@ -912,13 +911,14 @@ async function generateLocalImageThumbnail(file) {
     if (window.createImageBitmap) {
       createImageBitmap(file).then(function (bmp) {
         var canvas = document.createElement('canvas');
-        var maxDim = 360;
+        var maxDim = 240;
         var scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
         canvas.width = Math.round(bmp.width * scale);
         canvas.height = Math.round(bmp.height * scale);
         var ctx = canvas.getContext('2d');
         ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-        var dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+        var dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+        if (bmp.close) bmp.close();
         resolve(dataUrl);
       }).catch(function () {
         resolve(null);
@@ -927,6 +927,251 @@ async function generateLocalImageThumbnail(file) {
     }
     resolve(null);
   });
+}
+
+// Fast Concurrent Batch Upload Worker with Batch-Init & Batched DB/Redis Commit
+// Minimizes Cloudflare KV writes (1 write per 20 files) while running 4 parallel uploads!
+async function fastRunBatchUploads(tasks, opts) {
+  opts = opts || {};
+  _cancelSignal = { cancelled: false, paused: false, resumeResolve: null, xhr: null };
+  var upBar = $('upBar'), upName = $('upName'), upStatus = $('upStatus'), upFill = $('upFill'), upPct = $('upPct'), upPauseBtn = $('upPauseBtn');
+  if (upBar) {
+    upBar.classList.remove('hidden');
+    document.body.classList.add('has-active-upload');
+  }
+  if (upPauseBtn) {
+    upPauseBtn.innerHTML = '<i class="fas fa-pause"></i>';
+    upPauseBtn.onclick = toggleUploadPause;
+  }
+
+  var totalTasks = tasks.length;
+  var completedFilesBuffer = [];
+  var completedThumbsBuffer = [];
+  var uploadedCount = 0;
+  var failedCount = 0;
+  var doneCount = 0;
+  var flushing = false;
+  var throttleDelayMs = 0;
+
+  async function flushCompleted(force) {
+    if (flushing) return;
+    if (!force && completedFilesBuffer.length < 20) return;
+    if (completedFilesBuffer.length === 0 && completedThumbsBuffer.length === 0) return;
+
+    flushing = true;
+    try {
+      var batchF = completedFilesBuffer.splice(0, completedFilesBuffer.length);
+      var batchT = completedThumbsBuffer.splice(0, completedThumbsBuffer.length);
+      for (var att = 1; att <= 5; att++) {
+        try {
+          var sr = await apiBatchUploadComplete(batchF, batchT);
+          if (sr && sr.ok) {
+            // Update local in-memory DB immediately
+            if (S.db && S.db.files) {
+              batchF.forEach(function(item) {
+                S.db.files.push({
+                  id: item.fileLocalId,
+                  googleFileId: item.googleFileId,
+                  driveId: item.driveId,
+                  folderId: item.folderId || null,
+                  name: item.name,
+                  size: item.size,
+                  mimeType: item.mimeType || 'application/octet-stream',
+                  date: new Date().toISOString()
+                });
+              });
+            }
+            if (window._folderThumbCache && batchT.length) {
+              batchT.forEach(function(th) {
+                var pk = (th.driveId || '') + ':' + (th.folderId || 'root');
+                if (!window._folderThumbCache[pk]) window._folderThumbCache[pk] = {};
+                window._folderThumbCache[pk][th.googleFileId] = th.dataUrl;
+              });
+            }
+            break;
+          }
+        } catch(e) {}
+        await new Promise(function(r) { setTimeout(r, 1200 * att); });
+      }
+    } finally {
+      flushing = false;
+    }
+  }
+
+  // Group tasks by (driveId, folderId) and pre-fetch upload URLs in batches of 12
+  var sessionMap = new Map();
+  async function preInitBucket(bucketTasks) {
+    for (var idx = 0; idx < bucketTasks.length; idx += 12) {
+      if (_cancelSignal.cancelled) break;
+      var chunk = bucketTasks.slice(idx, idx + 12);
+      var first = chunk[0];
+      try {
+        var reqList = chunk.map(function(t) {
+          return { tempId: t.tId, name: t.file.name, size: t.file.size, mimeType: t.file.type || 'application/octet-stream' };
+        });
+        var res = await apiBatchUploadInit(first.driveId, first.folderId, first.googleFolderId, reqList);
+        if (res && Array.isArray(res.sessions)) {
+          res.sessions.forEach(function(s) {
+            if (s.uploadUrl) sessionMap.set(s.tempId, s);
+          });
+        }
+      } catch(e) {}
+    }
+  }
+
+  // Determine concurrency: 4 parallel for small/medium files, 2 for big videos/archives
+  var avgSize = totalTasks ? tasks.reduce(function(a, t) { return a + (t.file.size || 0); }, 0) / totalTasks : 0;
+  var concurrency = avgSize > 15 * 1048576 ? 2 : 4;
+  if (totalTasks === 1) concurrency = 1;
+
+  // Pre-init first 36 files upfront while keeping remaining buckets ready on demand
+  var bucketsByDir = new Map();
+  tasks.forEach(function(t) {
+    var bk = (t.driveId || '') + '::' + (t.folderId || '') + '::' + (t.googleFolderId || '');
+    if (!bucketsByDir.has(bk)) bucketsByDir.set(bk, []);
+    bucketsByDir.get(bk).push(t);
+  });
+
+  if (upStatus) upStatus.textContent = 'Preparing fast batch upload (' + totalTasks + ' files)…';
+  for (var bucketList of bucketsByDir.values()) {
+    if (_cancelSignal.cancelled) break;
+    await preInitBucket(bucketList);
+  }
+
+  var nextIdx = 0;
+  var flushTimer = setInterval(function() {
+    if (completedFilesBuffer.length > 0 && !flushing) flushCompleted(true);
+  }, 4500);
+
+  async function processTask(task) {
+    var file = task.file;
+    var tId = task.tId;
+    var resolvedDriveId = task.driveId || _driveId || (S.db && S.db.drives && S.db.drives[0] ? S.db.drives[0].id : null);
+    var destFolder = task.folderId || null;
+    var destGoogleFolder = task.googleFolderId || null;
+    if (!destGoogleFolder && destFolder && S.db && Array.isArray(S.db.folders)) {
+      var matchedF = S.db.folders.find(function(f){ return f.id === destFolder || f.googleFolderId === destFolder; });
+      if (matchedF && matchedF.googleFolderId) destGoogleFolder = matchedF.googleFolderId;
+    }
+
+    var isVid = (file.type && file.type.startsWith('video/')) || /\.(mp4|mov|webm|m4v|mkv|avi)$/i.test(file.name);
+    var isImg = (file.type && file.type.startsWith('image/')) || /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif)$/i.test(file.name);
+    var localThumbPromise = isVid ? generateLocalVideoThumbnail(file) : isImg ? generateLocalImageThumbnail(file) : Promise.resolve(null);
+
+    var maxRetries = 4;
+    var lastErr = null;
+    var lastSpeed = 0;
+
+    for (var attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        if (_cancelSignal.cancelled) throw new Error('Cancelled');
+        if (throttleDelayMs > 0) await new Promise(function(r) { setTimeout(r, throttleDelayMs); });
+
+        var ses = (attempt === 1) ? sessionMap.get(tId) : null;
+        if (!ses || !ses.uploadUrl) {
+          ses = await apiUploadInit(resolvedDriveId, destFolder, file.name, file.size, file.type || 'application/octet-stream', destGoogleFolder);
+        }
+        if (!ses || !ses.uploadUrl) {
+          throw new Error(ses ? (ses.error || 'Upload init failed') : 'Empty init response');
+        }
+
+        var localSig = {
+          get cancelled() { return _cancelSignal.cancelled; },
+          get paused() { return _cancelSignal.paused; },
+          xhr: null
+        };
+        var result = await uploadToGoogleResumable(ses.uploadUrl, file, function(loaded, total, speed) {
+          lastSpeed = speed || lastSpeed;
+          var pct = total > 0 ? Math.round(loaded / total * 100) : 0;
+          tmUpdate(tId, pct, speed, loaded);
+        }, localSig);
+
+        if (!result || !result.googleFileId) {
+          throw new Error('Google did not return file ID');
+        }
+
+        var localThumb = await localThumbPromise;
+        if (localThumb) {
+          try {
+            var prefix = isVid ? 'td_vthumb_' : 'td_ithumb_';
+            localStorage.setItem(prefix + result.googleFileId, localThumb);
+          } catch(e) {}
+        }
+
+        tmDone(tId, true);
+        completedFilesBuffer.push({
+          fileLocalId: ses.fileLocalId || uid(),
+          googleFileId: result.googleFileId,
+          driveId: resolvedDriveId,
+          folderId: destFolder,
+          name: file.name,
+          size: file.size,
+          mimeType: file.type || 'application/octet-stream'
+        });
+        if (localThumb) {
+          completedThumbsBuffer.push({
+            driveId: resolvedDriveId,
+            folderId: destFolder,
+            googleFileId: result.googleFileId,
+            dataUrl: localThumb
+          });
+        }
+        if (completedFilesBuffer.length >= 20) {
+          await flushCompleted(true);
+        }
+        throttleDelayMs = Math.max(0, throttleDelayMs - 200);
+        return { ok: true, _speed: lastSpeed };
+      } catch(e) {
+        lastErr = e;
+        if (_cancelSignal.cancelled || e.message === 'Cancelled') break;
+        if (e.message && (e.message.includes('429') || e.message.includes('503') || e.message.includes('rate'))) {
+          throttleDelayMs = Math.min(3000, throttleDelayMs + 800);
+        }
+        if (attempt < maxRetries) {
+          await new Promise(function(r) { setTimeout(r, 1500 * attempt); });
+        }
+      }
+    }
+
+    tmDone(tId, false, lastErr ? lastErr.message : 'Upload failed');
+    return { ok: false, error: lastErr ? lastErr.message : 'Upload failed' };
+  }
+
+  async function workerLoop() {
+    while (true) {
+      if (_cancelSignal.cancelled) break;
+      var i = nextIdx++;
+      if (i >= totalTasks) break;
+      var task = tasks[i];
+      if (upName) upName.textContent = task.file.name;
+      var res = await processTask(task);
+      doneCount++;
+      if (res && res.ok) uploadedCount++;
+      else failedCount++;
+
+      var pctAll = Math.round(doneCount / totalTasks * 100);
+      if (upFill) upFill.style.width = pctAll + '%';
+      if (upPct) upPct.textContent = pctAll + '%';
+      if (upStatus) upStatus.textContent = doneCount + ' / ' + totalTasks + ' uploaded' + (failedCount ? ' (' + failedCount + ' failed)' : '');
+      if (typeof opts.onFileComplete === 'function') opts.onFileComplete(task, res);
+    }
+  }
+
+  try {
+    var workers = [];
+    for (var w = 0; w < concurrency; w++) workers.push(workerLoop());
+    await Promise.all(workers);
+    await flushCompleted(true);
+  } finally {
+    clearInterval(flushTimer);
+    if (upBar) upBar.classList.add('hidden');
+    document.body.classList.remove('has-active-upload');
+    if (upFill) upFill.style.width = '0%';
+    if (upPct) upPct.textContent = '0%';
+  }
+
+  if (S.db && S.db.files) tmSyncWithServer(S.db.files);
+  return { uploadedCount: uploadedCount, failedCount: failedCount };
 }
 
 async function uploadOne(file, targetFolderId, existingTid, targetGoogleFolderId, targetDriveId) {
@@ -1044,8 +1289,14 @@ async function uploadOne(file, targetFolderId, existingTid, targetGoogleFolderId
               folderId: destFolder,
               name: file.name,
               size: file.size,
-              mimeType: file.type || 'application/octet-stream'
+              mimeType: file.type || 'application/octet-stream',
+              thumbDataUrl: localThumb || null
             });
+            if (localThumb && window._folderThumbCache) {
+              var pk = (activeDriveId || '') + ':' + (destFolder || 'root');
+              if (!window._folderThumbCache[pk]) window._folderThumbCache[pk] = {};
+              window._folderThumbCache[pk][result.googleFileId] = localThumb;
+            }
             if (saveRes && saveRes.ok) {
               saveOk = true;
               break;

@@ -161,7 +161,28 @@ function apiCreateUser(u, p, d)   { return apiFetch('admin/users',      { method
 function apiDeleteUser(id)        { return apiFetch('admin/users/'+id,  { method:'DELETE' }); }
 function apiChangeAdminPass(p)    { return apiFetch('admin/change-password', { method:'POST', body:JSON.stringify({newPassword:p}) }); }
 function apiUploadComplete(body)      { return apiFetch('upload/complete',  { method:'POST', body:JSON.stringify(body) }); }
-function apiBatchUploadComplete(files){ return apiFetch('upload/batch-complete', { method:'POST', body:JSON.stringify({ files: files }) }); }
+function apiBatchUploadInit(driveId, folderId, googleFolderId, files) {
+  return apiFetch('upload/batch-init', {
+    method: 'POST',
+    body: JSON.stringify({
+      driveId: driveId || null,
+      folderId: folderId || null,
+      googleFolderId: googleFolderId || null,
+      files: files
+    })
+  });
+}
+function apiBatchUploadComplete(files, thumbs){ return apiFetch('upload/batch-complete', { method:'POST', body:JSON.stringify({ files: files || [], thumbs: thumbs || [] }) }); }
+function apiBatchSaveThumbs(thumbs) { return apiFetch('thumbs/batch-save', { method:'POST', body:JSON.stringify({ thumbs: thumbs || [] }) }); }
+function apiFetchFolderThumbPack(driveId, folderId) {
+  var tok = (S.ses && S.ses.token) ? S.ses.token : '';
+  var dTok = getDriveUnlockToken(driveId);
+  var q = 'thumbs/pack?driveId=' + encodeURIComponent(driveId || '') +
+    (folderId ? '&folderId=' + encodeURIComponent(folderId) : '') +
+    (tok ? '&token=' + encodeURIComponent(tok) : '') +
+    (dTok ? '&driveToken=' + encodeURIComponent(dTok) : '');
+  return apiFetch(q);
+}
 function apiCopyFiles(fileIds, targetFolderId, targetDriveId) {
   return apiFetch('files/copy', { method:'POST', body: JSON.stringify({ fileIds: fileIds, targetFolderId: targetFolderId || null, targetDriveId: targetDriveId || null }) });
 }
@@ -460,4 +481,11 @@ function apiSetFolderVisibility(folderId, adminOnly, allowedUsers) {
     method: 'POST',
     body: JSON.stringify({ folderId: folderId, adminOnly: !!adminOnly, allowedUsers: allowedUsers || [] })
   });
+}
+function apiAdminUpstashStatus() { return apiFetch('admin/upstash-config', { method: 'GET' }); }
+function apiAdminUpstashSave(upstashUrl, upstashToken) {
+  return apiFetch('admin/upstash-config', { method: 'POST', body: JSON.stringify({ upstashUrl: upstashUrl, upstashToken: upstashToken }) });
+}
+function apiAdminBackfillThumbs(driveId, folderIndex, limit) {
+  return apiFetch('admin/backfill-thumbs', { method: 'POST', body: JSON.stringify({ driveId: driveId || null, folderIndex: folderIndex || 0, limit: limit || 20 }) });
 }

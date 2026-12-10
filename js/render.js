@@ -354,6 +354,10 @@ function renderFilesPage(driveId, folderId){
   }
 
   const gridView=S.listMode!==true;
+  const pk = (driveId || '') + ':' + (folderId || 'root');
+  if (!window._folderThumbCache) window._folderThumbCache = {};
+  const hasPackLoaded = !!window._folderThumbCache[pk];
+  const hasMedia = files.some(function(f){ const c = ftCfg(f.name, f.mimeType).cat; return c === 'image' || c === 'video'; });
   const html=gridView
     ?`<div class="file-grid ${sz}">${folders.map(f=>folderCard(f)).join('')}${files.map(f=>fileCard(f)).join('')}</div>`
     :`<div class="file-list"><div class="fl-hdr"><span>Name</span><span>Size</span><span>Date</span><span></span></div>${folders.map(f=>folderRow(f)).join('')}${files.map(f=>fileRow(f)).join('')}</div>`;
@@ -365,6 +369,23 @@ function renderFilesPage(driveId, folderId){
   </div>`;
   wireToolbar();
   setupDragDrop();
+  if (gridView && hasMedia && !hasPackLoaded && typeof apiFetchFolderThumbPack === 'function') {
+    apiFetchFolderThumbPack(driveId, folderId).then(function(res) {
+      var thumbs = (res && res.thumbs) ? res.thumbs : {};
+      window._folderThumbCache[pk] = thumbs;
+      pc.querySelectorAll('img[data-gid]').forEach(function(img) {
+        var gid = img.getAttribute('data-gid');
+        var defSrc = img.getAttribute('data-deferred-src');
+        if (gid && thumbs[gid]) { img.src = thumbs[gid]; }
+        else if (defSrc && (!img.getAttribute('src') || img.getAttribute('src').startsWith('data:image/gif'))) { img.src = defSrc; }
+      });
+    }).catch(function() {
+      pc.querySelectorAll('img[data-deferred-src]').forEach(function(img) {
+        var defSrc = img.getAttribute('data-deferred-src');
+        if (defSrc && (!img.getAttribute('src') || img.getAttribute('src').startsWith('data:image/gif'))) { img.src = defSrc; }
+      });
+    });
+  }
 }
 
 function toolbarHtml(driveId,folderId){
@@ -634,6 +655,11 @@ function handleVideoThumbFallback(imgEl) {
         try {
           if (gId) localStorage.setItem('td_vthumb_' + gId, dataUrl);
           if (vidId) localStorage.setItem('td_vthumb_' + vidId, dataUrl);
+          if (gId && typeof apiBatchSaveThumbs === 'function') {
+            var dId = imgEl.getAttribute('data-drive-id') || _driveId || '';
+            var fId = imgEl.getAttribute('data-folder-id') || _folderId || null;
+            apiBatchSaveThumbs([{ driveId: dId, folderId: fId, googleFileId: gId, dataUrl: dataUrl }]).catch(function(){});
+          }
         } catch(e) {}
       }
     });
@@ -728,7 +754,7 @@ function folderCard(f){
     <div class="card-select-btn ${isSelected ? 'selected' : ''}" onclick="event.stopPropagation(); toggleFileSelect('${esc(f.id)}')" title="Select folder">
       <i class="fas fa-check"></i>
     </div>
-    <div class="card-bill-btn" onclick="event.stopPropagation();window.open('/trip.html?folder=' + encodeURIComponent('${esc(f.id)}'),'_blank')" title="Trip Bills & Expense Splitter">
+    <div class="card-bill-btn" onclick="event.stopPropagation();window.open('/trip.html?folder=' + encodeURIComponent('${esc(f.id)}') + '&drive=' + encodeURIComponent('${esc(f.driveId||_driveId||"")}'),'_blank')" title="Trip Bills & Expense Splitter">
       <i class="fas fa-receipt"></i> <span class="bill-label">Bills</span>
     </div>
     ${isLocked ? `
@@ -804,18 +830,26 @@ function fileCard(f){
     isArchive ? `openArchiveViewer('${esc(f.id)}')` :
     (canDownload ? `downloadFile('${esc(f.id)}')` : `toast('File downloads disabled by administrator','warning')`);
 
+  const pk = (driveId || '') + ':' + (f.folderId || 'root');
+  const packMap = window._folderThumbCache && window._folderThumbCache[pk];
+  const packSrc = (packMap && f.googleFileId && packMap[f.googleFileId]) ? packMap[f.googleFileId] : null;
+  const packReady = !!packMap;
+  const blankGif = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const imgInitialSrc = packSrc || getCachedThumb('td_ithumb_' + f.googleFileId) || getCachedThumb('td_ithumb_' + f.id) || (packReady ? thumbUrl : blankGif);
+  const vidInitialSrc = packSrc || getCachedThumb('td_vthumb_' + f.googleFileId) || getCachedThumb('td_vthumb_' + f.id) || (packReady ? thumbUrl : blankGif);
+
   return `<div class="fg-card ${isImage?'is-image':isVideo?'is-video':''} ${isSelected ? 'is-selected' : ''}" data-item-id="${esc(f.id)}" ondblclick="${dblAction}" onclick="handleCardClick('${esc(f.id)}', event)">
     <div class="card-select-btn ${isSelected ? 'selected' : ''}" onclick="event.stopPropagation(); toggleFileSelect('${esc(f.id)}')" title="Select file">
       <i class="fas fa-check"></i>
     </div>
     ${isImage ? `
       <div class="fg-thumb-wrap">
-        <img class="fg-thumb" src="${(getCachedThumb('td_ithumb_' + f.googleFileId) || getCachedThumb('td_ithumb_' + f.id)) || thumbUrl}" alt="${esc(f.name)}" loading="lazy" decoding="async" data-col="${cfg.col}" data-icon="${cfg.icon}" onerror="handleImageThumbFallback(this)">
+        <img class="fg-thumb" src="${imgInitialSrc}" data-gid="${esc(f.googleFileId||'')}" data-deferred-src="${thumbUrl}" alt="${esc(f.name)}" loading="lazy" decoding="async" data-col="${cfg.col}" data-icon="${cfg.icon}" onerror="handleImageThumbFallback(this)">
         <div class="thumb-hover-overlay"><i class="fas fa-eye"></i></div>
       </div>
     ` : isVideo ? `
       <div class="fg-thumb-wrap video-thumb-wrap">
-        <img class="fg-thumb video-fg-thumb" src="${(getCachedThumb('td_vthumb_' + f.googleFileId) || getCachedThumb('td_vthumb_' + f.id)) || thumbUrl}" alt="${esc(f.name)}" loading="lazy" decoding="async" data-vid-url="${previewUrl}" data-vid-id="${esc(f.id)}" data-gid="${esc(f.googleFileId)}" onerror="handleVideoThumbFallback(this)">
+        <img class="fg-thumb video-fg-thumb" src="${vidInitialSrc}" data-deferred-src="${thumbUrl}" data-drive-id="${esc(driveId)}" data-folder-id="${esc(f.folderId||'')}" alt="${esc(f.name)}" loading="lazy" decoding="async" data-vid-url="${previewUrl}" data-vid-id="${esc(f.id)}" data-gid="${esc(f.googleFileId||'')}" onerror="handleVideoThumbFallback(this)">
         <div class="video-play-badge"><i class="fas fa-play"></i></div>
         <span class="video-tag-pill">VIDEO</span>
         <div class="thumb-hover-overlay"><i class="fas fa-play"></i></div>

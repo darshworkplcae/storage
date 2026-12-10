@@ -1048,7 +1048,7 @@ async function hUI(req,env){
 }
 async function hUC(req,env){
   const body=await req.json().catch(()=>({}));
-  let {fileLocalId,googleFileId,driveId,folderId,name,size,mimeType,thumb}=body;
+  let {fileLocalId,googleFileId,driveId,folderId,name,size,mimeType,thumb,thumbDataUrl}=body;
   const db=await uGet(env,'td:db');
   if(!driveId && folderId) {
     const f = (db && db.folders || []).find(x => x.id === folderId);
@@ -1096,9 +1096,14 @@ async function hUC(req,env){
   }
   if(drv && typeof size === 'number') drv.usedBytes = (drv.usedBytes || 0) + size;
   if(!db.activityLog) db.activityLog=[];
-  db.activityLog.unshift({id:uid(),type:'upload',name,size,driveId,driveLetter:drv?drv.email:'?',ts:new Date().toISOString()});
+  db.activityLog.unshift({id:uid(),type:'upload',name,size,driveId:drv.id,driveLetter:drv?drv.email:'?',ts:new Date().toISOString()});
   if(db.activityLog.length>100) db.activityLog=db.activityLog.slice(0,100);
   await uSet(env,'td:db',db);
+  const tUrl = thumbDataUrl || thumb;
+  if (tUrl && googleFileId && typeof tUrl === 'string' && tUrl.startsWith('data:image/')) {
+    const p = batchSaveThumbsToUpstash(env, db, [{ driveId: drv.id, folderId: folderId || null, googleFileId, dataUrl: tUrl }]).catch(() => {});
+    if (_globalCtx && typeof _globalCtx.waitUntil === 'function') _globalCtx.waitUntil(p);
+  }
   return J({ok:true});
 }
 function isFolderAccessDenied(folderId, db, ses) {
@@ -1180,24 +1185,33 @@ async function hDL(req,env,gId){
   }
   let at=await gAT(env,drv.encToken);
   const range=req.headers.get('Range');
-  let gResp=await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(gId)}?alt=media&supportsAllDrives=true`,{
+  const dlUrl=`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(gId)}?alt=media&supportsAllDrives=true`;
+  let gResp=await fetch(dlUrl,{
     headers:{
       Authorization:`Bearer ${at}`,
       ...(range?{Range:range}:{})
     }
   });
 
-  // If token was expired (401), force refresh and retry immediately!
+  // If token was expired (401), force refresh and retry immediately; if 429/503, brief backoff retry
   if(gResp.status===401){
     try{
       at=await gAT(env,drv.encToken,true);
-      gResp=await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(gId)}?alt=media&supportsAllDrives=true`,{
+      gResp=await fetch(dlUrl,{
         headers:{
           Authorization:`Bearer ${at}`,
           ...(range?{Range:range}:{})
         }
       });
     }catch(e){}
+  } else if (gResp.status === 429 || gResp.status >= 500) {
+    await new Promise(r => setTimeout(r, 450));
+    gResp=await fetch(dlUrl,{
+      headers:{
+        Authorization:`Bearer ${at}`,
+        ...(range?{Range:range}:{})
+      }
+    });
   }
 
   const effectiveName=fileObj?fileObj.name:(url.searchParams.get('name')||'download');
@@ -1240,6 +1254,320 @@ async function hDL(req,env,gId){
     headers:respHeaders
   });
 }
+// ─── Upstash Redis Packed Thumbnail Cache Helpers ─────────────────────────────
+function getThumbCreds(env, db) {
+  const url = (db && db.upstashUrl) || env.UPSTASH_URL || UPS_URL;
+  const tok = (db && db.upstashToken) || env.UPSTASH_TOKEN || UPS_TOK;
+  return { url, tok };
+}
+
+async function upsCmd(env, db, cmdArr) {
+  const { url, tok } = getThumbCreds(env, db);
+  if (!url || !tok) return { error: 'No Upstash credentials configured' };
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(cmdArr)
+    });
+    return await r.json().catch(() => ({ error: 'Invalid Upstash JSON' }));
+  } catch (e) {
+    return { error: e.message || 'Upstash fetch error' };
+  }
+}
+
+function getThumbFolderKey(driveId, folderId) {
+  return folderId ? `td:th:${folderId}` : `td:th:root_${driveId || 'default'}`;
+}
+
+function abToDataUrl(buf, ct) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    const slice = bytes.subarray(i, Math.min(i + 8192, bytes.length));
+    bin += String.fromCharCode.apply(null, slice);
+  }
+  return `data:${ct || 'image/jpeg'};base64,${btoa(bin)}`;
+}
+
+function dataUrlToBytes(dataUrl) {
+  const idx = dataUrl.indexOf(',');
+  if (idx === -1) return null;
+  const meta = dataUrl.slice(5, idx);
+  const ct = meta.split(';')[0] || 'image/jpeg';
+  const bstr = atob(dataUrl.slice(idx + 1));
+  const u8 = new Uint8Array(bstr.length);
+  for (let i = 0; i < bstr.length; i++) u8[i] = bstr.charCodeAt(i);
+  return { ct, buf: u8.buffer };
+}
+
+function saveThumbToUpstashBg(env, db, driveId, folderId, gId, buf, ct) {
+  if (!buf || buf.byteLength > 28000) return; // keep Redis light (~4-28 KB max per thumb)
+  const dataUrl = abToDataUrl(buf, ct);
+  const thKey = getThumbFolderKey(driveId, folderId);
+  const p = upsCmd(env, db, ['HSET', thKey, gId, dataUrl]).catch(() => {});
+  if (_globalCtx && typeof _globalCtx.waitUntil === 'function') _globalCtx.waitUntil(p);
+}
+
+async function batchSaveThumbsToUpstash(env, db, items) {
+  if (!Array.isArray(items) || !items.length) return 0;
+  const groups = new Map();
+  for (const it of items) {
+    if (!it || !it.googleFileId || !it.dataUrl) continue;
+    if (typeof it.dataUrl !== 'string' || !it.dataUrl.startsWith('data:image/') || it.dataUrl.length > 45000) continue;
+    const thKey = getThumbFolderKey(it.driveId, it.folderId || null);
+    if (!groups.has(thKey)) groups.set(thKey, []);
+    groups.get(thKey).push(it.googleFileId, it.dataUrl);
+  }
+  let saved = 0;
+  for (const [thKey, kvPairs] of groups.entries()) {
+    if (kvPairs.length >= 2) {
+      const res = await upsCmd(env, db, ['HSET', thKey, ...kvPairs]);
+      if (!res.error) saved += kvPairs.length / 2;
+    }
+  }
+  return saved;
+}
+
+async function hGetThumbPack(req, env) {
+  const url = new URL(req.url);
+  const driveId = url.searchParams.get('driveId') || null;
+  const folderId = url.searchParams.get('folderId') || null;
+  const tokenParam = url.searchParams.get('token');
+  let ses = null;
+  if (tokenParam) {
+    const signedUser = await verifySignedToken(tokenParam, gEK(env));
+    if (signedUser) ses = signedUser;
+    else {
+      const v = await uGet(env, `td:ses:${tokenParam}`);
+      ses = String(v || '').replace(/^"|"$/g, '') || null;
+    }
+  }
+  if (!ses) ses = await vSes(req, env, null);
+  const db = await uGet(env, 'td:db');
+  if (!db) return J({ thumbs: {} });
+
+  if (folderId && isFolderAccessDenied(folderId, db, ses)) {
+    return J({ error: 'Access denied' }, 403);
+  }
+  const effectiveDriveId = driveId || (folderId && (db.folders || []).find(f => f.id === folderId)?.driveId) || (db.drives && db.drives[0] ? db.drives[0].id : null);
+  const drv = (db.drives || []).find(d => d.id === effectiveDriveId);
+  if (!ses) {
+    if (!effectiveDriveId || !isDriveOpen(effectiveDriveId, db)) return J({ error: 'Sign in required' }, 401);
+  }
+  if (!ses && drv && drv.passwordHash && !await vDriveToken(req, env, drv.id)) {
+    return J({ error: 'Drive locked' }, 403);
+  }
+
+  const thKey = getThumbFolderKey(effectiveDriveId, folderId);
+  const res = await upsCmd(env, db, ['HGETALL', thKey]);
+  const thumbs = {};
+  if (res && Array.isArray(res.result)) {
+    for (let i = 0; i + 1 < res.result.length; i += 2) {
+      thumbs[res.result[i]] = res.result[i + 1];
+    }
+  }
+  return new Response(JSON.stringify({ ok: true, thumbs, count: Object.keys(thumbs).length }), {
+    status: 200,
+    headers: { ...COR, 'Content-Type': 'application/json', 'Cache-Control': 'private, max-age=60' }
+  });
+}
+
+async function hBatchSaveThumbs(req, env) {
+  const body = await req.json().catch(() => ({}));
+  const items = Array.isArray(body.thumbs) ? body.thumbs : [];
+  if (!items.length) return J({ ok: true, saved: 0 });
+  const db = await uGet(env, 'td:db');
+  if (!db) return J({ error: 'DB error' }, 500);
+  const ses = await vSes(req, env, null);
+  const firstDrive = items[0].driveId || (db.drives && db.drives[0] ? db.drives[0].id : null);
+  if (!ses && (!firstDrive || !isDriveOpen(firstDrive, db))) return J({ error: 'Unauthorized' }, 401);
+  const saved = await batchSaveThumbsToUpstash(env, db, items);
+  return J({ ok: true, saved });
+}
+
+async function hAdminUpstashConfig(req, env) {
+  if (!await vSes(req, env, 'admin')) return J({ error: 'Admin only' }, 401);
+  const db = await uGet(env, 'td:db');
+  if (!db) return J({ error: 'DB error' }, 500);
+  if (req.method === 'GET') {
+    const creds = getThumbCreds(env, db);
+    const ping = await upsCmd(env, db, ['PING']);
+    const dbsize = ping.error ? null : await upsCmd(env, db, ['DBSIZE']);
+    return J({
+      ok: !ping.error,
+      ping: ping.result || null,
+      error: ping.error || null,
+      dbsize: dbsize && dbsize.result !== undefined ? dbsize.result : null,
+      configuredUrl: creds.url ? creds.url.replace(/^(https?:\/\/[^/]+).*$/, '$1') : null,
+      hasCustomUrl: !!(db.upstashUrl && db.upstashToken)
+    });
+  }
+  const body = await req.json().catch(() => ({}));
+  const url = String(body.upstashUrl || '').trim().replace(/\/+$/, '');
+  const tok = String(body.upstashToken || '').trim();
+  if (!url || !tok) return J({ error: 'Both Upstash REST URL and Token are required' }, 400);
+  const testRes = await upsCmd(env, { upstashUrl: url, upstashToken: tok }, ['PING']);
+  if (testRes.error) return J({ error: 'Upstash connection failed: ' + testRes.error }, 400);
+  db.upstashUrl = url;
+  db.upstashToken = tok;
+  await uSet(env, 'td:db', db);
+  return J({ ok: true, ping: testRes.result || 'PONG' });
+}
+
+async function hAdminBackfillThumbs(req, env) {
+  if (!await vSes(req, env, 'admin')) return J({ error: 'Admin only' }, 401);
+  const db = await uGet(env, 'td:db');
+  if (!db) return J({ error: 'DB error' }, 500);
+  const body = await req.json().catch(() => ({}));
+  const driveFilter = body.driveId || null;
+  const folderCursor = parseInt(body.folderIndex || 0, 10) || 0;
+  const chunkLimit = Math.min(24, Math.max(5, parseInt(body.limit || 20, 10) || 20));
+
+  // Verify Upstash first
+  const ping = await upsCmd(env, db, ['PING']);
+  if (ping.error) {
+    return J({ error: 'Upstash Redis unavailable: ' + ping.error, upstashError: true }, 503);
+  }
+
+  // Build list of (driveId, folderId, googleFolderId) buckets that contain image/video files
+  const bucketsMap = new Map();
+  const folderMap = new Map((db.folders || []).map(f => [f.id, f]));
+  for (const f of (db.files || [])) {
+    if (f.trashed || f.destroyed || !f.googleFileId) continue;
+    if (driveFilter && f.driveId !== driveFilter) continue;
+    const isMedia = (f.mimeType && (f.mimeType.startsWith('image/') || f.mimeType.startsWith('video/'))) ||
+      /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif|mp4|mov|webm|m4v|mkv|avi)$/i.test(f.name || '');
+    if (!isMedia) continue;
+    const bKey = `${f.driveId || ''}::${f.folderId || 'root'}`;
+    if (!bucketsMap.has(bKey)) {
+      const fObj = f.folderId ? folderMap.get(f.folderId) : null;
+      const drv = (db.drives || []).find(d => d.id === f.driveId);
+      bucketsMap.set(bKey, {
+        driveId: f.driveId,
+        folderId: f.folderId || null,
+        folderName: fObj ? fObj.name : 'Root',
+        googleFolderId: fObj ? fObj.googleFolderId : (drv ? drv.rootFolderId : null),
+        files: []
+      });
+    }
+    bucketsMap.get(bKey).files.push(f);
+  }
+
+  const buckets = Array.from(bucketsMap.values());
+  if (folderCursor >= buckets.length) {
+    return J({ ok: true, done: true, totalBuckets: buckets.length, folderIndex: folderCursor, savedCount: 0, skippedCount: 0 });
+  }
+
+  const bucket = buckets[folderCursor];
+  const drv = (db.drives || []).find(d => d.id === bucket.driveId);
+  if (!drv || !drv.encToken) {
+    return J({ ok: true, done: folderCursor + 1 >= buckets.length, nextFolderIndex: folderCursor + 1, totalBuckets: buckets.length, folderName: bucket.folderName, savedCount: 0, skippedCount: bucket.files.length });
+  }
+
+  const thKey = getThumbFolderKey(bucket.driveId, bucket.folderId);
+  const existingKeysRes = await upsCmd(env, db, ['HKEYS', thKey]);
+  const existingSet = new Set(Array.isArray(existingKeysRes.result) ? existingKeysRes.result : []);
+  const missingFiles = bucket.files.filter(f => !existingSet.has(f.googleFileId));
+
+  if (!missingFiles.length) {
+    return J({
+      ok: true,
+      done: folderCursor + 1 >= buckets.length,
+      nextFolderIndex: folderCursor + 1,
+      totalBuckets: buckets.length,
+      folderName: bucket.folderName,
+      savedCount: 0,
+      skippedCount: bucket.files.length,
+      remainingInFolder: 0
+    });
+  }
+
+  let at = null;
+  try { at = await gAT(env, drv.encToken); }
+  catch (e) { at = await gAT(env, drv.encToken, true).catch(() => null); }
+  if (!at) {
+    return J({ ok: true, done: folderCursor + 1 >= buckets.length, nextFolderIndex: folderCursor + 1, totalBuckets: buckets.length, folderName: bucket.folderName, savedCount: 0, error: 'Token error for drive ' + drv.name });
+  }
+
+  // Fetch thumbnailLinks in 1-2 Google Drive list calls for the folder instead of N individual metadata calls!
+  const linkMap = new Map();
+  if (bucket.googleFolderId) {
+    let pt = '';
+    for (let page = 0; page < 3; page++) {
+      const q = encodeURIComponent(`'${bucket.googleFolderId}' in parents and trashed = false`);
+      const u = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,thumbnailLink,mimeType)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true${pt ? `&pageToken=${pt}` : ''}`;
+      const r = await fetch(u, { headers: { Authorization: `Bearer ${at}` } }).catch(() => ({ ok: false }));
+      if (!r.ok) break;
+      const d = await r.json().catch(() => ({}));
+      if (d.files) d.files.forEach(gf => { if (gf.thumbnailLink) linkMap.set(gf.id, gf.thumbnailLink); });
+      pt = d.nextPageToken || '';
+      if (!pt) break;
+    }
+  }
+
+  const slice = missingFiles.slice(0, chunkLimit);
+  const toSave = [];
+  let failedCount = 0;
+
+  // Fetch up to `slice.length` (max 24) compact =s220 thumbnails safely within subrequest limit!
+  await Promise.all(slice.map(async (f) => {
+    try {
+      let tLink = linkMap.get(f.googleFileId);
+      if (!tLink) {
+        // Fallback single-file metadata fetch only if parent folder list didn't include it
+        const mr = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.googleFileId)}?fields=thumbnailLink&supportsAllDrives=true`, {
+          headers: { Authorization: `Bearer ${at}` }
+        }).catch(() => ({ ok: false }));
+        if (mr.ok) {
+          const md = await mr.json().catch(() => ({}));
+          tLink = md.thumbnailLink;
+        }
+      }
+      if (!tLink) {
+        failedCount++;
+        return;
+      }
+      const compactUrl = tLink.replace(/=s\d+$/, '=s220');
+      let tResp = await fetch(compactUrl, { headers: { Authorization: `Bearer ${at}` } }).catch(() => ({ ok: false }));
+      if (!tResp.ok) tResp = await fetch(compactUrl).catch(() => ({ ok: false }));
+      if (!tResp.ok) {
+        failedCount++;
+        return;
+      }
+      const buf = await tResp.arrayBuffer();
+      if (buf && buf.byteLength > 0 && buf.byteLength <= 32000) {
+        const ct = tResp.headers.get('Content-Type') || 'image/jpeg';
+        toSave.push(f.googleFileId, abToDataUrl(buf, ct));
+      } else {
+        failedCount++;
+      }
+    } catch (e) {
+      failedCount++;
+    }
+  }));
+
+  let savedCount = 0;
+  if (toSave.length >= 2) {
+    const hsetRes = await upsCmd(env, db, ['HSET', thKey, ...toSave]);
+    if (!hsetRes.error) savedCount = toSave.length / 2;
+  }
+
+  const remainingInFolder = Math.max(0, missingFiles.length - slice.length);
+  const moveNext = remainingInFolder === 0 || (savedCount === 0 && failedCount === slice.length);
+  return J({
+    ok: true,
+    done: moveNext && (folderCursor + 1 >= buckets.length),
+    nextFolderIndex: moveNext ? folderCursor + 1 : folderCursor,
+    totalBuckets: buckets.length,
+    folderName: bucket.folderName,
+    savedCount,
+    failedCount,
+    skippedCount: existingSet.size,
+    remainingInFolder: moveNext ? 0 : remainingInFolder
+  });
+}
+
 async function hThumb(req,env,gId){
   const url=new URL(req.url);
   const reqSz = url.searchParams.get('sz') || 's360';
@@ -1309,6 +1637,31 @@ async function hThumb(req,env,gId){
     return new Response('Drive is locked by password',{status:403,headers:COR});
   }
 
+  // 3. Upstash Redis Packed Thumbnail Cache hit (~15ms, 0 Google Drive API calls!)
+  try {
+    const thKey = getThumbFolderKey(drv.id, fileObj ? fileObj.folderId : null);
+    const uRes = await upsCmd(env, db, ['HGET', thKey, gId]);
+    if (uRes && typeof uRes.result === 'string' && uRes.result.startsWith('data:')) {
+      const decoded = dataUrlToBytes(uRes.result);
+      if (decoded && decoded.buf) {
+        if (_memThumbCache.size > 400) {
+          const first = _memThumbCache.keys().next().value;
+          _memThumbCache.delete(first);
+        }
+        _memThumbCache.set(memKey, decoded);
+        const rResp = new Response(decoded.buf, {
+          status: 200,
+          headers: { ...COR, 'Content-Type': decoded.ct, 'Cache-Control': 'public, max-age=604800, s-maxage=604800, immutable' }
+        });
+        try {
+          if (_globalCtx && typeof _globalCtx.waitUntil === 'function') _globalCtx.waitUntil(caches.default.put(req, rResp.clone()).catch(()=>{}));
+          else caches.default.put(req, rResp.clone()).catch(()=>{});
+        } catch(e) {}
+        return rResp;
+      }
+    }
+  } catch(e) {}
+
   let at = null;
   try {
     at = await gAT(env, drv.encToken);
@@ -1361,6 +1714,7 @@ async function hThumb(req,env,gId){
         _memThumbCache.delete(first);
       }
       _memThumbCache.set(memKey, { ct, buf });
+      saveThumbToUpstashBg(env, db, drv.id, fileObj ? fileObj.folderId : null, gId, buf, ct);
       const thumbResp = new Response(buf,{
         status:200,
         headers:{
@@ -1395,6 +1749,7 @@ async function hThumb(req,env,gId){
         _memThumbCache.delete(first);
       }
       _memThumbCache.set(memKey, { ct, buf });
+      saveThumbToUpstashBg(env, db, drv.id, fileObj ? fileObj.folderId : null, gId, buf, ct);
       const imgThumbResp = new Response(buf, {
         status: 200,
         headers: {
@@ -2050,6 +2405,32 @@ async function hDebugDB(req, env) {
       removedCount: removedFiles.length,
       removedFiles,
       remainingDrive2Files: db.files.filter(f => f.driveId === drvId).length
+    });
+  }
+
+  if (action === 'test-upstash') {
+    const creds = getThumbCreds(env, db);
+    const ping = await upsCmd(env, db, ['PING']);
+    const dbsize = ping.error ? null : await upsCmd(env, db, ['DBSIZE']);
+    return J({
+      ok: !ping.error,
+      ping,
+      dbsize,
+      hasEnvUrl: !!env.UPSTASH_URL,
+      hasEnvTok: !!env.UPSTASH_TOKEN,
+      hasDbUrl: !!db.upstashUrl,
+      host: creds.url ? creds.url.replace(/^(https?:\/\/[^/]+).*$/, '$1') : null
+    });
+  }
+
+  if (action === 'trip-clean-slate') {
+    const did = applyTripCleanSlateAndDriveMigration(db, true);
+    if (did) await uSet(env, 'td:db', db);
+    return J({
+      ok: true,
+      tripUsers: (db.tripUsers || []).map(u => ({ id: u.id, name: u.name, username: u.username, driveId: u.driveId })),
+      tripKeys: Object.keys(db.tripData || {}),
+      manali: db.tripData['mxhw5b7bt7pj6'] || null
     });
   }
 
@@ -4174,18 +4555,116 @@ async function hCopyFiles(req, env) {
   return J({ ok: true, copiedCount: copiedFiles.length, files: copiedFiles });
 }
 
+async function hUBI(req, env) {
+  const body = await req.json().catch(() => ({}));
+  let { driveId, folderId, googleFolderId, files } = body;
+  if (!Array.isArray(files) || !files.length) return J({ sessions: [] });
+  const batch = files.slice(0, 15); // Keep safely under Cloudflare 50-subrequest limit
+
+  const db = await uGet(env, 'td:db');
+  if (!db) return J({ error: 'DB error' }, 500);
+  if (!driveId && folderId) {
+    const f = (db.folders || []).find(x => x.id === folderId);
+    if (f && f.driveId) driveId = f.driveId;
+  }
+  if (!driveId && db.drives && db.drives.length) driveId = db.drives[0].id;
+
+  const isOpenTarget = isDriveOpen(driveId, db);
+  const ses = await vSes(req, env, null);
+  if (!ses && !isOpenTarget) return J({ error: 'Sign in required' }, 401);
+
+  const drv = (db.drives || []).find(d => d.id === driveId) || (db.drives || [])[0];
+  if (!drv) return J({ error: 'Drive not found' }, 404);
+  if (!ses && drv.passwordHash && !await vDriveToken(req, env, drv.id)) {
+    return J({ error: 'Drive is locked by password' }, 403);
+  }
+
+  let at;
+  try { at = await gAT(env, drv.encToken); }
+  catch (e) {
+    try { at = await gAT(env, drv.encToken, true); }
+    catch (e2) { return J({ error: 'Google Drive token error: ' + (e2.message || e.message) }, 500); }
+  }
+
+  let pid = drv.rootFolderId;
+  if (folderId) {
+    const allFolders = (db.folders || []).concat((_memDBCache && _memDBCache.folders) || []);
+    const f = allFolders.find(x => x.id === folderId || x.googleFolderId === folderId);
+    if (f && f.googleFolderId) pid = f.googleFolderId;
+    else if (f && f.name) {
+      let parentGId = drv.rootFolderId;
+      if (f.parentId) {
+        const pf = allFolders.find(x => x.id === f.parentId);
+        if (pf && pf.googleFolderId) parentGId = pf.googleFolderId;
+      }
+      const newGId = await mkDir(at, f.name, parentGId).catch(() => null);
+      if (newGId) {
+        f.googleFolderId = newGId;
+        pid = newGId;
+        (db.folders || []).forEach(x => { if (x.id === f.id) x.googleFolderId = newGId; });
+        await uSet(env, 'td:db', db);
+      }
+    } else if (googleFolderId && googleFolderId.length > 10) {
+      pid = googleFolderId;
+    } else if (folderId.length > 20 && !folderId.includes('-')) {
+      pid = folderId;
+    }
+  } else if (googleFolderId && googleFolderId.length > 10) {
+    pid = googleFolderId;
+  }
+
+  const origin = new URL(req.url).origin;
+  const sessions = await Promise.all(batch.map(async (item) => {
+    const { tempId, name, size, mimeType } = item;
+    if (isOpenTarget && !ses) {
+      const isMedia = (mimeType && (mimeType.startsWith('image/') || mimeType.startsWith('video/'))) || (name && /\.(jpg|jpeg|png|gif|webp|mp4|mov|mkv|webm|avi)$/i.test(name));
+      if (!isMedia) return { tempId, error: 'Open drive only allows photos and videos' };
+    }
+    const doInit = () => fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${at}`,
+        'Content-Type': 'application/json',
+        'X-Upload-Content-Type': mimeType || 'application/octet-stream',
+        'X-Upload-Content-Length': String(size || 0),
+        'Origin': origin
+      },
+      body: JSON.stringify({ name, mimeType: mimeType || 'application/octet-stream', parents: [pid] })
+    });
+    let ir = await doInit().catch(() => ({ status: 500, headers: new Headers() }));
+    if (ir.status === 429 || ir.status >= 500) {
+      await new Promise(r => setTimeout(r, 900));
+      ir = await doInit().catch(() => ({ status: 500, headers: new Headers() }));
+    }
+    const uUrl = ir.headers ? ir.headers.get('Location') : null;
+    if (!uUrl) return { tempId, error: 'Upload init HTTP ' + ir.status };
+    return { tempId, uploadUrl: uUrl, fileLocalId: uid() };
+  }));
+
+  return J({ ok: true, sessions, driveId: drv.id });
+}
+
 async function hUBC(req, env) {
   const body = await req.json().catch(() => ({}));
-  const { files } = body;
-  if (!Array.isArray(files) || !files.length) return J({ ok: true });
+  const { files, thumbs } = body;
+  if ((!Array.isArray(files) || !files.length) && (!Array.isArray(thumbs) || !thumbs.length)) return J({ ok: true });
   const db = await uGet(env, 'td:db');
   if (!db) return J({ error: 'DB error' }, 500);
   const ses = await vSes(req, env, null);
   if (!db.files) db.files = [];
 
   const added = [];
-  for (const item of files) {
-    const { fileLocalId, googleFileId, driveId, folderId, name, size, mimeType } = item;
+  const thumbItems = Array.isArray(thumbs) ? [...thumbs] : [];
+
+  for (const item of (files || [])) {
+    let { fileLocalId, googleFileId, driveId, folderId, name, size, mimeType, thumbDataUrl } = item;
+    if (!driveId && folderId) {
+      const f = (db.folders || []).find(x => x.id === folderId);
+      if (f && f.driveId) driveId = f.driveId;
+    }
+    if (!driveId && db.drives && db.drives.length) driveId = db.drives[0].id;
+    const drv = (db.drives || []).find(d => d.id === driveId);
+
     const existingFile = db.files.find(f => f.id === fileLocalId || (googleFileId && f.googleFileId === googleFileId));
     if (existingFile) {
       existingFile.name = name;
@@ -4198,7 +4677,7 @@ async function hUBC(req, env) {
       const isAdmOnly = parentFolder ? !!parentFolder.adminOnly : false;
       const fAllowedUsers = (parentFolder && Array.isArray(parentFolder.allowedUsers) && parentFolder.allowedUsers.length) ? [...parentFolder.allowedUsers] : undefined;
       const newFile = {
-        id: fileLocalId,
+        id: fileLocalId || uid(),
         googleFileId,
         driveId,
         folderId: folderId || null,
@@ -4212,10 +4691,36 @@ async function hUBC(req, env) {
       if (fAllowedUsers) newFile.allowedUsers = fAllowedUsers;
       db.files.push(newFile);
       added.push(newFile);
+      if (drv && typeof size === 'number') drv.usedBytes = (drv.usedBytes || 0) + size;
+    }
+    if (thumbDataUrl && googleFileId) {
+      thumbItems.push({ driveId, folderId: folderId || null, googleFileId, dataUrl: thumbDataUrl });
     }
   }
 
-  await uSet(env, 'td:db', db);
+  if (added.length > 0) {
+    if (!db.activityLog) db.activityLog = [];
+    const firstDrv = (db.drives || []).find(d => d.id === added[0].driveId);
+    const totalSz = added.reduce((a, b) => a + (b.size || 0), 0);
+    db.activityLog.unshift({
+      id: uid(),
+      type: 'upload',
+      name: added.length === 1 ? added[0].name : `${added.length} files uploaded`,
+      size: totalSz,
+      driveId: added[0].driveId,
+      driveLetter: firstDrv ? firstDrv.email : '?',
+      ts: new Date().toISOString()
+    });
+    if (db.activityLog.length > 100) db.activityLog = db.activityLog.slice(0, 100);
+    await uSet(env, 'td:db', db);
+  }
+
+  if (thumbItems.length > 0) {
+    const p = batchSaveThumbsToUpstash(env, db, thumbItems).catch(() => {});
+    if (_globalCtx && typeof _globalCtx.waitUntil === 'function') _globalCtx.waitUntil(p);
+    else await p;
+  }
+
   return J({ ok: true, addedCount: added.length });
 }
 
@@ -4224,35 +4729,112 @@ async function hInit(req,env){const url=new URL(req.url),ex=await uGet(env,'td:d
 
 // TripSplit & Bill Manager Backend Module
 const DEFAULT_TRIP_NAMES = ['Amar', 'Darshan', 'Soham', 'Omakr', 'Rohit', 'Nikhil', 'Bhushan'];
+const DEFAULT_TRIP_DRIVE_ID = 'mv3txae19acz2';
 
-async function makeTripToken(username, secret) {
+function resolveTripDriveId(db, folderId, explicitDriveId) {
+  if (folderId && db && Array.isArray(db.folders)) {
+    const f = db.folders.find(x => x.id === folderId);
+    if (f && f.driveId) return f.driveId;
+  }
+  if (folderId && db && db.tripData && db.tripData[folderId] && db.tripData[folderId].driveId) {
+    return db.tripData[folderId].driveId;
+  }
+  if (explicitDriveId && db && Array.isArray(db.drives) && db.drives.some(d => d.id === explicitDriveId)) {
+    return explicitDriveId;
+  }
+  return DEFAULT_TRIP_DRIVE_ID;
+}
+
+function applyTripCleanSlateAndDriveMigration(db, force = false) {
+  if (!db) return false;
+  if (!force && db._tripCleanSlateV2) return false;
+
+  db._tripCleanSlateV2 = true;
+  if (!Array.isArray(db.tripUsers)) db.tripUsers = [];
+  if (!Array.isArray(db.deletedTripUsers)) db.deletedTripUsers = [];
+  if (!db.tripData) db.tripData = {};
+
+  // 1. Delete fake Test Friend completely
+  db.tripUsers = db.tripUsers.filter(u => (u.username || '').toLowerCase() !== 'testfriend');
+  db.deletedTripUsers = db.deletedTripUsers.filter(u => (u.username || '').toLowerCase() !== 'testfriend');
+
+  // 2. Scope existing real friends exclusively to Drive 2 (Bakchod Gauys) so Drives 1 & 3 start at 0 friends
+  db.tripUsers.forEach(u => {
+    if (!u.driveId) u.driveId = DEFAULT_TRIP_DRIVE_ID;
+  });
+
+  // 3. Remove fake/old test trips ('general', 'trip_test123', 'mvb97x9ssopls' Kenjalgad), keeping only Manali ('mxhw5b7bt7pj6')
+  const staleTripIds = ['general', 'trip_test123', 'mvb97x9ssopls'];
+  staleTripIds.forEach(tid => {
+    if (db.tripData[tid]) delete db.tripData[tid];
+  });
+
+  // Also ensure any other trip has driveId and clean out testfriend
+  Object.keys(db.tripData).forEach(fid => {
+    const t = db.tripData[fid];
+    if (!t) return;
+    if (!t.driveId) t.driveId = resolveTripDriveId(db, fid, null);
+    if (Array.isArray(t.members)) {
+      t.members = t.members.filter(m => String(m).toLowerCase() !== 'testfriend');
+    }
+    if (Array.isArray(t.bills)) {
+      t.bills = t.bills.filter(b => (b.paidBy || '').toLowerCase() !== 'testfriend');
+      t.bills.forEach(b => {
+        if (Array.isArray(b.splitMembers)) {
+          b.splitMembers = b.splitMembers.filter(m => String(m).toLowerCase() !== 'testfriend');
+        }
+      });
+    }
+  });
+
+  return true;
+}
+
+async function makeTripToken(username, driveId, secret) {
   const ts = Date.now().toString(36);
-  const data = `trip_${username.toLowerCase()}.${ts}`;
-  const sig = await sha256(`tdtrip:${data}:${secret}`);
-  return `ttk_${data}.${sig.slice(0, 32)}`;
+  const dId = driveId || DEFAULT_TRIP_DRIVE_ID;
+  const un = username.toLowerCase();
+  const data = `${dId}.${un}.${ts}`;
+  const sig = await sha256(`tdtrip2:${data}:${secret}`);
+  return `ttk_t2_${data}.${sig.slice(0, 32)}`;
 }
 
 async function verifyTripToken(token, secret) {
-  if (!token || typeof token !== 'string' || !token.startsWith('ttk_trip_')) return null;
-  const parts = token.slice(9).split('.');
-  if (parts.length !== 3) return null;
-  const [username, tsStr, sig] = parts;
-  const ts = parseInt(tsStr, 36);
-  if (isNaN(ts) || Date.now() - ts > 30 * 86400 * 1000) return null; // 30-day login
-  const expectedSig = (await sha256(`tdtrip:trip_${username}.${tsStr}:${secret}`)).slice(0, 32);
-  if (sig === expectedSig) return username;
+  if (!token || typeof token !== 'string') return null;
+  if (token.startsWith('ttk_t2_')) {
+    const parts = token.slice(7).split('.');
+    if (parts.length !== 4) return null;
+    const [driveId, username, tsStr, sig] = parts;
+    const ts = parseInt(tsStr, 36);
+    if (isNaN(ts) || Date.now() - ts > 30 * 86400 * 1000) return null;
+    const expectedSig = (await sha256(`tdtrip2:${driveId}.${username}.${tsStr}:${secret}`)).slice(0, 32);
+    if (sig === expectedSig) return { username, driveId };
+    return null;
+  }
+  if (token.startsWith('ttk_trip_')) {
+    const parts = token.slice(9).split('.');
+    if (parts.length !== 3) return null;
+    const [username, tsStr, sig] = parts;
+    const ts = parseInt(tsStr, 36);
+    if (isNaN(ts) || Date.now() - ts > 30 * 86400 * 1000) return null;
+    const expectedSig = (await sha256(`tdtrip:trip_${username}.${tsStr}:${secret}`)).slice(0, 32);
+    if (sig === expectedSig) return { username, driveId: DEFAULT_TRIP_DRIVE_ID };
+  }
   return null;
 }
 
 async function ensureTripUsers(db) {
   if (!db.tripUsers) db.tripUsers = [];
-  let changed = false;
+  if (!db.deletedTripUsers) db.deletedTripUsers = [];
+  let changed = applyTripCleanSlateAndDriveMigration(db, false);
   for (const name of DEFAULT_TRIP_NAMES) {
     const un = name.toLowerCase();
-    let existing = db.tripUsers.find(u => u.username && u.username.toLowerCase() === un);
-    if (!existing) {
+    const existing = db.tripUsers.find(u => u.username && u.username.toLowerCase() === un && (u.driveId || DEFAULT_TRIP_DRIVE_ID) === DEFAULT_TRIP_DRIVE_ID);
+    const wasDeleted = db.deletedTripUsers.find(u => u.username && u.username.toLowerCase() === un && (u.driveId || DEFAULT_TRIP_DRIVE_ID) === DEFAULT_TRIP_DRIVE_ID);
+    if (!existing && !wasDeleted) {
       db.tripUsers.push({
         id: uid(),
+        driveId: DEFAULT_TRIP_DRIVE_ID,
         name: name,
         username: un,
         passwordHash: await sha256(name.toUpperCase()),
@@ -4267,6 +4849,10 @@ async function ensureTripUsers(db) {
   return changed;
 }
 
+function getDriveTripUsers(db, driveId) {
+  return (db.tripUsers || []).filter(u => (u.driveId || DEFAULT_TRIP_DRIVE_ID) === driveId);
+}
+
 async function hTripAPI(req, env, subpath, method) {
   let db = await uGet(env, 'td:db');
   if (!db) db = { v: 3, drives: [], files: [], folders: [] };
@@ -4275,18 +4861,26 @@ async function hTripAPI(req, env, subpath, method) {
     await uSet(env, 'td:db', db);
   }
   if (!db.tripData) db.tripData = {};
+  if (!db.deletedTripUsers) db.deletedTripUsers = [];
 
   const url = new URL(req.url);
   const authHeader = req.headers.get('Authorization') || '';
   const token = authHeader.replace(/^Bearer\s+/i, '') || url.searchParams.get('token') || '';
-  const loggedInUser = await verifyTripToken(token, gEK(env));
+  const sesObj = await verifyTripToken(token, gEK(env));
+  const loggedInUser = sesObj ? sesObj.username : null;
+  const loggedInDriveId = sesObj ? sesObj.driveId : null;
   const adminSes = await vSes(req, env, 'admin');
 
-  // 1. GET /api/trip/users — Public list of user profiles (for dropdown and dashboard)
+  // 1. GET /api/trip/users — Public list of user profiles scoped to drive
   if (subpath === 'users' && method === 'GET') {
+    const folderId = url.searchParams.get('folderId') || null;
+    const driveId = resolveTripDriveId(db, folderId, url.searchParams.get('driveId') || null);
+    const driveUsers = getDriveTripUsers(db, driveId);
     return J({
-      users: (db.tripUsers || []).map(u => ({
+      driveId,
+      users: driveUsers.map(u => ({
         id: u.id,
+        driveId: u.driveId || DEFAULT_TRIP_DRIVE_ID,
         name: u.name,
         username: u.username,
         upiId: u.upiId || '',
@@ -4299,11 +4893,13 @@ async function hTripAPI(req, env, subpath, method) {
   // 2. POST /api/trip/login — User selects name from list and enters password
   if (subpath === 'login' && method === 'POST') {
     const body = await req.json().catch(() => ({}));
-    const { username, password } = body;
+    const { username, password, folderId, driveId: bodyDriveId } = body;
     if (!username || !password) return J({ error: 'Username and password required' }, 400);
 
-    const user = (db.tripUsers || []).find(u => u.username.toLowerCase() === username.toLowerCase().trim());
-    if (!user) return J({ error: 'User not found' }, 404);
+    const driveId = resolveTripDriveId(db, folderId, bodyDriveId);
+    const driveUsers = getDriveTripUsers(db, driveId);
+    const user = driveUsers.find(u => u.username.toLowerCase() === username.toLowerCase().trim());
+    if (!user) return J({ error: 'User not found in this drive' }, 404);
 
     const passHash = await sha256(password);
     if (user.passwordHash !== passHash && user.passwordHash !== await sha256(password.toUpperCase())) {
@@ -4311,12 +4907,13 @@ async function hTripAPI(req, env, subpath, method) {
     }
 
     const isDarshan = user.username.toLowerCase() === 'darshan' || !!adminSes;
-    const tToken = await makeTripToken(user.username, gEK(env));
+    const tToken = await makeTripToken(user.username, driveId, gEK(env));
     return J({
       ok: true,
       token: tToken,
       user: {
         id: user.id,
+        driveId,
         name: user.name,
         username: user.username,
         upiId: user.upiId || '',
@@ -4330,7 +4927,7 @@ async function hTripAPI(req, env, subpath, method) {
   // 2b. POST /api/trip/create-user (or /api/trip/register)
   if ((subpath === 'create-user' || subpath === 'register') && method === 'POST') {
     const body = await req.json().catch(() => ({}));
-    const { name, username, password, upiId } = body;
+    const { name, username, password, upiId, folderId, driveId: bodyDriveId, addToTrip } = body;
     if (!name || !name.trim()) return J({ error: 'Name is required' }, 400);
     if (!username || !username.trim()) return J({ error: 'Username is required' }, 400);
     if (!password || !password.trim()) return J({ error: 'Password is required' }, 400);
@@ -4338,14 +4935,16 @@ async function hTripAPI(req, env, subpath, method) {
     const cleanUsername = username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
     if (!cleanUsername) return J({ error: 'Username must contain letters or numbers' }, 400);
 
-    if (!db.tripUsers) db.tripUsers = [];
-    const existing = db.tripUsers.find(u => (u.username||'').toLowerCase() === cleanUsername);
+    const driveId = resolveTripDriveId(db, folderId, bodyDriveId);
+    const driveUsers = getDriveTripUsers(db, driveId);
+    const existing = driveUsers.find(u => (u.username || '').toLowerCase() === cleanUsername);
     if (existing) {
-      return J({ error: 'Username already taken. Please choose another username or log in.' }, 409);
+      return J({ error: 'Username already taken in this drive. Please choose another username or log in.' }, 409);
     }
 
     const newUser = {
       id: uid(),
+      driveId,
       name: name.trim(),
       username: cleanUsername,
       passwordHash: await sha256(password.trim()),
@@ -4355,15 +4954,27 @@ async function hTripAPI(req, env, subpath, method) {
       dateCreated: new Date().toISOString()
     };
     db.tripUsers.push(newUser);
+
+    if (addToTrip && folderId) {
+      if (!db.tripData[folderId]) {
+        db.tripData[folderId] = { folderId, driveId, bills: [], settlements: [], concessions: [], members: [] };
+      }
+      if (!Array.isArray(db.tripData[folderId].members)) db.tripData[folderId].members = [];
+      if (!db.tripData[folderId].members.includes(cleanUsername)) {
+        db.tripData[folderId].members.push(cleanUsername);
+      }
+    }
+
     await uSet(env, 'td:db', db);
 
-    const tToken = await makeTripToken(cleanUsername, gEK(env));
+    const tToken = await makeTripToken(cleanUsername, driveId, gEK(env));
     const isDarshan = cleanUsername === 'darshan' || !!adminSes;
     return J({
       ok: true,
       token: tToken,
       user: {
         id: newUser.id,
+        driveId,
         name: newUser.name,
         username: newUser.username,
         upiId: newUser.upiId,
@@ -4377,13 +4988,20 @@ async function hTripAPI(req, env, subpath, method) {
   // 3. GET /api/trip/me — Check session
   if (subpath === 'me' && method === 'GET') {
     if (!loggedInUser) return J({ error: 'Not logged in' }, 401);
-    const user = (db.tripUsers || []).find(u => u.username === loggedInUser);
+    const reqFolderId = url.searchParams.get('folderId') || null;
+    const reqDriveId = reqFolderId ? resolveTripDriveId(db, reqFolderId, url.searchParams.get('driveId')) : (url.searchParams.get('driveId') || loggedInDriveId || DEFAULT_TRIP_DRIVE_ID);
+    if (loggedInDriveId && reqDriveId && loggedInDriveId !== reqDriveId) {
+      return J({ error: 'Session belongs to a different drive' }, 401);
+    }
+    const driveUsers = getDriveTripUsers(db, loggedInDriveId || reqDriveId);
+    const user = driveUsers.find(u => u.username.toLowerCase() === loggedInUser.toLowerCase());
     if (!user) return J({ error: 'User not found' }, 404);
     const isDarshan = user.username.toLowerCase() === 'darshan' || !!adminSes;
     return J({
       ok: true,
       user: {
         id: user.id,
+        driveId: user.driveId || DEFAULT_TRIP_DRIVE_ID,
         name: user.name,
         username: user.username,
         upiId: user.upiId || '',
@@ -4398,7 +5016,8 @@ async function hTripAPI(req, env, subpath, method) {
   if (subpath === 'profile' && method === 'POST') {
     if (!loggedInUser) return J({ error: 'Unauthorized — Please login' }, 401);
     const body = await req.json().catch(() => ({}));
-    const user = (db.tripUsers || []).find(u => u.username === loggedInUser);
+    const driveUsers = getDriveTripUsers(db, loggedInDriveId || DEFAULT_TRIP_DRIVE_ID);
+    const user = driveUsers.find(u => u.username.toLowerCase() === loggedInUser.toLowerCase());
     if (!user) return J({ error: 'User not found' }, 404);
 
     if (body.upiId !== undefined) user.upiId = String(body.upiId).trim();
@@ -4413,6 +5032,7 @@ async function hTripAPI(req, env, subpath, method) {
       ok: true,
       user: {
         id: user.id,
+        driveId: user.driveId || DEFAULT_TRIP_DRIVE_ID,
         name: user.name,
         username: user.username,
         upiId: user.upiId || '',
@@ -4423,73 +5043,74 @@ async function hTripAPI(req, env, subpath, method) {
 
   // 5. GET /api/trip/folders — List folders for trip selection
   if (subpath === 'folders' && method === 'GET') {
-    const folders = (db.folders || []).filter(f => !f.trashed && !f.destroyed).map(f => ({
-      id: f.id,
-      name: f.name,
-      parentId: f.parentId,
-      driveId: f.driveId
-    }));
+    const driveFilter = url.searchParams.get('driveId') || null;
+    const folders = (db.folders || [])
+      .filter(f => !f.trashed && !f.destroyed && (!driveFilter || f.driveId === driveFilter))
+      .map(f => ({
+        id: f.id,
+        name: f.name,
+        parentId: f.parentId,
+        driveId: f.driveId
+      }));
     return J({ folders });
   }
 
-  // 6. GET /api/trip/data?folderId=... — Trip details, bills, settlements
+  // 6. GET /api/trip/data?folderId=... — Trip details, bills, settlements (drive-isolated)
   if (subpath === 'data' && method === 'GET') {
     const folderId = url.searchParams.get('folderId') || 'general';
+    const driveId = resolveTripDriveId(db, folderId, url.searchParams.get('driveId') || null);
+    const drvObj = (db.drives || []).find(d => d.id === driveId);
+    const driveUsers = getDriveTripUsers(db, driveId);
+    const activeUsernamesSet = new Set(driveUsers.map(u => u.username.toLowerCase()));
+
     const trip = db.tripData[folderId] || {
       folderId,
+      driveId,
       bills: [],
       settlements: [],
       concessions: []
     };
 
-    // Clean stale test settlement mvcsd0nug1mh7 if present
-    if (trip.settlements) {
-      const origLen = trip.settlements.length;
-      trip.settlements = trip.settlements.filter(s => s.id !== 'mvcsd0nug1mh7');
-      if (trip.settlements.length !== origLen) {
-        await uSet(env, 'td:db', db);
-      }
-    }
-
-    // Determine attending members for this trip
-    let tripMemberUsernames = null;
+    // Determine attending members for this trip (0 members if new empty trip!)
+    let tripMemberUsernames = [];
     let hasSelectedMembers = true;
     if (Array.isArray(trip.members) && trip.members.length > 0) {
-      tripMemberUsernames = trip.members.map(m => m.toLowerCase());
+      tripMemberUsernames = trip.members.map(m => m.toLowerCase()).filter(m => activeUsernamesSet.has(m));
+      if (tripMemberUsernames.length === 0 && (trip.bills || []).length === 0) {
+        hasSelectedMembers = false;
+      }
     } else {
-      // If no members set yet, check if there are existing bills
       const billUsers = new Set();
       (trip.bills || []).forEach(b => {
-        if (b.paidBy) billUsers.add(b.paidBy.toLowerCase());
-        if (Array.isArray(b.splitMembers)) b.splitMembers.forEach(m => billUsers.add(m.toLowerCase()));
+        if (b.paidBy && activeUsernamesSet.has(b.paidBy.toLowerCase())) billUsers.add(b.paidBy.toLowerCase());
+        if (Array.isArray(b.splitMembers)) b.splitMembers.forEach(m => {
+          if (activeUsernamesSet.has(m.toLowerCase())) billUsers.add(m.toLowerCase());
+        });
       });
       if (billUsers.size > 0) {
         tripMemberUsernames = Array.from(billUsers);
         trip.members = tripMemberUsernames;
       } else {
-        // New or empty trip: no members selected yet
         hasSelectedMembers = false;
-        tripMemberUsernames = (db.tripUsers || []).map(u => u.username.toLowerCase());
+        tripMemberUsernames = [];
       }
     }
 
-    // Direct Pairwise Debt Matrix: pairwise[debtor][creditor]
     const allUsers = tripMemberUsernames;
     const pairwise = {};
     for (const u1 of allUsers) {
       pairwise[u1] = {};
-      for (const u2 of allUsers) {
-        pairwise[u1][u2] = 0;
-      }
+      for (const u2 of allUsers) pairwise[u1][u2] = 0;
     }
 
-    // 1. Accumulate each friend's share directly to the bill's payer
     let totalExpenses = 0;
     (trip.bills || []).forEach(b => {
       const amt = parseFloat(b.amount) || 0;
       totalExpenses += amt;
       const payer = (b.paidBy || '').toLowerCase();
-      const splits = (b.splitMembers && b.splitMembers.length > 0) ? b.splitMembers.map(m => m.toLowerCase()) : allUsers;
+      const splits = (b.splitMembers && b.splitMembers.length > 0)
+        ? b.splitMembers.map(m => m.toLowerCase()).filter(m => activeUsernamesSet.has(m))
+        : allUsers;
       const share = splits.length > 0 ? (amt / splits.length) : 0;
 
       splits.forEach(m => {
@@ -4499,7 +5120,6 @@ async function hTripAPI(req, env, subpath, method) {
       });
     });
 
-    // 2. Verified settlements: payer paid payee, reducing pairwise debt
     let totalSettled = 0;
     (trip.settlements || []).forEach(s => {
       if (s.status === 'verified') {
@@ -4513,7 +5133,6 @@ async function hTripAPI(req, env, subpath, method) {
       }
     });
 
-    // 3. Concessions: concession for debtor by creditor reduces pairwise debt
     (trip.concessions || []).forEach(c => {
       const amt = parseFloat(c.amount) || 0;
       const forU = (c.forUser || '').toLowerCase();
@@ -4523,8 +5142,6 @@ async function hTripAPI(req, env, subpath, method) {
       }
     });
 
-    // 4. Direct 1-by-1 bill share debts (no mutual netting/subtraction so friends pay exact bill amounts)
-    // Every debtor pays their exact share directly to the bill's payer!
     const suggestions = [];
     for (let i = 0; i < allUsers.length; i++) {
       for (let j = 0; j < allUsers.length; j++) {
@@ -4533,7 +5150,7 @@ async function hTripAPI(req, env, subpath, method) {
         const uTo = allUsers[j];
         const dueAmt = Math.round(pairwise[uFrom][uTo] || 0);
         if (dueAmt >= 1) {
-          const payeeUser = (db.tripUsers || []).find(u => u.username.toLowerCase() === uTo);
+          const payeeUser = driveUsers.find(u => u.username.toLowerCase() === uTo);
           suggestions.push({
             fromUser: uFrom,
             toUser: uTo,
@@ -4546,7 +5163,6 @@ async function hTripAPI(req, env, subpath, method) {
       }
     }
 
-    // 5. Bilateral Mutual Offset Debts (where opposite debts between any 2 members cancel out)
     const mutualSuggestions = [];
     for (let i = 0; i < allUsers.length; i++) {
       for (let j = i + 1; j < allUsers.length; j++) {
@@ -4556,7 +5172,7 @@ async function hTripAPI(req, env, subpath, method) {
         const debtBtoA = (pairwise[uB] && pairwise[uB][uA]) || 0;
         const diff = Math.round(debtAtoB - debtBtoA);
         if (diff >= 1) {
-          const payeeUser = (db.tripUsers || []).find(u => u.username.toLowerCase() === uB);
+          const payeeUser = driveUsers.find(u => u.username.toLowerCase() === uB);
           mutualSuggestions.push({
             fromUser: uA,
             toUser: uB,
@@ -4566,7 +5182,7 @@ async function hTripAPI(req, env, subpath, method) {
             payeeQr: payeeUser ? payeeUser.qrDataUrl : ''
           });
         } else if (diff <= -1) {
-          const payeeUser = (db.tripUsers || []).find(u => u.username.toLowerCase() === uA);
+          const payeeUser = driveUsers.find(u => u.username.toLowerCase() === uA);
           mutualSuggestions.push({
             fromUser: uB,
             toUser: uA,
@@ -4582,7 +5198,7 @@ async function hTripAPI(req, env, subpath, method) {
     const folderObj = (db.folders || []).find(f => f.id === folderId);
     const tripCustomName = (trip && trip.tripName) ? trip.tripName : null;
 
-    const activeTripUsers = (db.tripUsers || []).filter(u => allUsers.includes(u.username.toLowerCase()));
+    const activeTripUsers = driveUsers.filter(u => allUsers.includes(u.username.toLowerCase()));
     const membersSummary = activeTripUsers.map(u => {
       const un = u.username.toLowerCase();
       let paid = 0;
@@ -4590,9 +5206,11 @@ async function hTripAPI(req, env, subpath, method) {
       (trip.bills || []).forEach(b => {
         const amt = parseFloat(b.amount) || 0;
         if ((b.paidBy || '').toLowerCase() === un) paid += amt;
-        const splits = (b.splitMembers && b.splitMembers.length > 0) ? b.splitMembers.map(x => x.toLowerCase()) : allUsers;
+        const splits = (b.splitMembers && b.splitMembers.length > 0)
+          ? b.splitMembers.map(x => x.toLowerCase()).filter(x => activeUsernamesSet.has(x))
+          : allUsers;
         if (splits.includes(un)) {
-          share += (amt / splits.length);
+          share += (amt / (splits.length || 1));
         }
       });
       let settledDelta = 0;
@@ -4628,10 +5246,12 @@ async function hTripAPI(req, env, subpath, method) {
 
     return J({
       folderId,
+      driveId,
+      driveName: drvObj ? drvObj.name : 'Drive',
       folderName: tripCustomName || (folderObj ? folderObj.name : 'Trip Expenses'),
       hasSelectedMembers,
       tripMembers: allUsers,
-      allRegisteredUsers: (db.tripUsers || []).map(u => ({ id: u.id, name: u.name, username: u.username, upiId: u.upiId || '' })),
+      allRegisteredUsers: driveUsers.map(u => ({ id: u.id, name: u.name, username: u.username, upiId: u.upiId || '' })),
       totalExpenses: Math.round(totalExpenses),
       totalSettled: Math.round(totalSettled),
       remainingDue: Math.max(0, Math.round(totalExpenses - totalSettled)),
@@ -4642,8 +5262,9 @@ async function hTripAPI(req, env, subpath, method) {
       suggestions,
       mutualSuggestions,
       membersSummary,
-      users: (db.tripUsers || []).map(u => ({
+      users: driveUsers.map(u => ({
         id: u.id,
+        driveId: u.driveId || DEFAULT_TRIP_DRIVE_ID,
         name: u.name,
         username: u.username,
         upiId: u.upiId || '',
@@ -4653,35 +5274,49 @@ async function hTripAPI(req, env, subpath, method) {
     });
   }
 
-  // 6b. POST /api/trip/members — Set trip members list
+  // 6b. POST /api/trip/members — Set trip members list (initial setup on empty 0-member trip allowed without prior login!)
   if (subpath === 'members' && method === 'POST') {
-    if (!loggedInUser && !adminSes) return J({ error: 'Please login to manage members' }, 401);
     const body = await req.json().catch(() => ({}));
-    const { folderId, members } = body;
+    const { folderId, members, driveId: bodyDriveId } = body;
     if (!folderId) return J({ error: 'folderId required' }, 400);
     if (!Array.isArray(members)) return J({ error: 'members must be an array' }, 400);
 
-    if (!db.tripData[folderId]) {
-      db.tripData[folderId] = { folderId, bills: [], settlements: [], concessions: [] };
+    const existingTrip = db.tripData[folderId];
+    const isFreshTrip = !existingTrip || ((!existingTrip.members || existingTrip.members.length === 0) && (!existingTrip.bills || existingTrip.bills.length === 0));
+    if (!isFreshTrip && !loggedInUser && !adminSes) {
+      return J({ error: 'Please login to manage members' }, 401);
     }
+
+    const driveId = resolveTripDriveId(db, folderId, bodyDriveId);
+    if (!db.tripData[folderId]) {
+      db.tripData[folderId] = { folderId, driveId, bills: [], settlements: [], concessions: [] };
+    }
+    db.tripData[folderId].driveId = driveId;
     db.tripData[folderId].members = members.map(m => String(m).trim().toLowerCase()).filter(Boolean);
     await uSet(env, 'td:db', db);
     return J({ ok: true, members: db.tripData[folderId].members });
   }
 
-  // 6c. POST /api/trip/members/add — Add single member to trip
+  // 6c. POST /api/trip/members/add — Add single member to trip (no auto-adding all users when empty!)
   if (subpath === 'members/add' && method === 'POST') {
-    if (!loggedInUser && !adminSes) return J({ error: 'Please login to add a member' }, 401);
     const body = await req.json().catch(() => ({}));
-    const { folderId, username } = body;
+    const { folderId, username, driveId: bodyDriveId } = body;
     if (!folderId || !username) return J({ error: 'folderId and username required' }, 400);
-    const un = String(username).trim().toLowerCase();
 
-    if (!db.tripData[folderId]) {
-      db.tripData[folderId] = { folderId, bills: [], settlements: [], concessions: [] };
+    const existingTrip = db.tripData[folderId];
+    const isFreshTrip = !existingTrip || ((!existingTrip.members || existingTrip.members.length === 0) && (!existingTrip.bills || existingTrip.bills.length === 0));
+    if (!isFreshTrip && !loggedInUser && !adminSes) {
+      return J({ error: 'Please login to add a member' }, 401);
     }
-    if (!Array.isArray(db.tripData[folderId].members) || !db.tripData[folderId].members.length) {
-      db.tripData[folderId].members = (db.tripUsers || []).map(u => u.username.toLowerCase());
+
+    const un = String(username).trim().toLowerCase();
+    const driveId = resolveTripDriveId(db, folderId, bodyDriveId);
+    if (!db.tripData[folderId]) {
+      db.tripData[folderId] = { folderId, driveId, bills: [], settlements: [], concessions: [], members: [] };
+    }
+    db.tripData[folderId].driveId = driveId;
+    if (!Array.isArray(db.tripData[folderId].members)) {
+      db.tripData[folderId].members = [];
     }
     if (!db.tripData[folderId].members.includes(un)) {
       db.tripData[folderId].members.push(un);
@@ -4715,55 +5350,73 @@ async function hTripAPI(req, env, subpath, method) {
   if (subpath === 'bill' && method === 'POST') {
     if (!loggedInUser) return J({ error: 'Unauthorized — Please login to add bill' }, 401);
     const body = await req.json().catch(() => ({}));
-    const { folderId, title, amount, splitMembers, receiptImage } = body;
+    const { folderId, title, amount, splitMembers, receiptImage, driveId: bodyDriveId } = body;
     if (!folderId || !title || !amount) return J({ error: 'Missing required bill fields' }, 400);
 
+    const driveId = resolveTripDriveId(db, folderId, bodyDriveId || loggedInDriveId);
     if (!db.tripData[folderId]) {
-      db.tripData[folderId] = { folderId, bills: [], settlements: [], concessions: [] };
+      db.tripData[folderId] = { folderId, driveId, bills: [], settlements: [], concessions: [] };
     }
+    db.tripData[folderId].driveId = driveId;
 
-    const userObj = (db.tripUsers || []).find(u => u.username === loggedInUser);
+    const driveUsers = getDriveTripUsers(db, driveId);
+    const userObj = driveUsers.find(u => u.username.toLowerCase() === loggedInUser.toLowerCase());
+    const effectiveSplits = Array.isArray(splitMembers) && splitMembers.length
+      ? splitMembers.map(x => String(x).trim().toLowerCase()).filter(Boolean)
+      : (Array.isArray(db.tripData[folderId].members) && db.tripData[folderId].members.length ? db.tripData[folderId].members : [loggedInUser.toLowerCase()]);
+
     const newBill = {
       id: uid(),
       title: String(title).trim(),
       amount: parseFloat(amount),
-      paidBy: loggedInUser,
+      paidBy: loggedInUser.toLowerCase(),
       paidByName: userObj ? userObj.name : loggedInUser,
-      splitMembers: Array.isArray(splitMembers) && splitMembers.length ? splitMembers : (db.tripUsers || []).map(u => u.username),
+      splitMembers: effectiveSplits,
       receiptImage: receiptImage || null,
       date: new Date().toISOString()
     };
+
+    if (!Array.isArray(db.tripData[folderId].members) || !db.tripData[folderId].members.length) {
+      db.tripData[folderId].members = Array.from(new Set([loggedInUser.toLowerCase(), ...effectiveSplits]));
+    }
 
     db.tripData[folderId].bills.unshift(newBill);
     await uSet(env, 'td:db', db);
     return J({ ok: true, bill: newBill });
   }
 
-  // 8. POST /api/trip/pay — Submit payment to payee (status: pending)
+  // 8. POST /api/trip/pay — Submit payment to payee (compulsory UTR or Note!)
   if (subpath === 'pay' && method === 'POST') {
     if (!loggedInUser) return J({ error: 'Unauthorized — Please login' }, 401);
     const body = await req.json().catch(() => ({}));
     const { folderId, toUser, amount, note, proofImage } = body;
     if (!folderId || !toUser || !amount) return J({ error: 'Missing payment fields' }, 400);
 
-    if (!db.tripData[folderId]) {
-      db.tripData[folderId] = { folderId, bills: [], settlements: [], concessions: [] };
+    const cleanNote = String(note || '').trim();
+    if (cleanNote.length < 2) {
+      return J({ error: 'UTR ID or payment note is required before submitting verification' }, 400);
     }
 
-    const fromUserObj = (db.tripUsers || []).find(u => u.username === loggedInUser);
-    const toUserObj = (db.tripUsers || []).find(u => u.username.toLowerCase() === toUser.toLowerCase());
+    const driveId = resolveTripDriveId(db, folderId, loggedInDriveId);
+    if (!db.tripData[folderId]) {
+      db.tripData[folderId] = { folderId, driveId, bills: [], settlements: [], concessions: [] };
+    }
+
+    const driveUsers = getDriveTripUsers(db, driveId);
+    const fromUserObj = driveUsers.find(u => u.username.toLowerCase() === loggedInUser.toLowerCase());
+    const toUserObj = driveUsers.find(u => u.username.toLowerCase() === toUser.toLowerCase());
 
     const newPayment = {
       id: uid(),
       folderId,
-      fromUser: loggedInUser,
+      fromUser: loggedInUser.toLowerCase(),
       fromUserName: fromUserObj ? fromUserObj.name : loggedInUser,
       toUser: toUser.toLowerCase(),
       toUserName: toUserObj ? toUserObj.name : toUser,
       amount: parseFloat(amount),
-      note: note || 'UPI Payment',
+      note: cleanNote,
       proofImage: proofImage || null,
-      status: 'pending', // Pending Verification
+      status: 'pending',
       date: new Date().toISOString()
     };
 
@@ -4786,7 +5439,6 @@ async function hTripAPI(req, env, subpath, method) {
     if (!s) return J({ error: 'Payment record not found' }, 404);
 
     if (action === 'delete') {
-      // Payer, payee, or admin can delete a payment record
       if (!adminSes && s.fromUser.toLowerCase() !== (loggedInUser || '').toLowerCase() && s.toUser.toLowerCase() !== (loggedInUser || '').toLowerCase()) {
         return J({ error: 'Only payer, payee or admin can delete this payment record' }, 403);
       }
@@ -4795,7 +5447,6 @@ async function hTripAPI(req, env, subpath, method) {
       return J({ ok: true, deleted: true });
     }
 
-    // Only payee or admin can verify/reject
     if (!adminSes && s.toUser.toLowerCase() !== loggedInUser.toLowerCase()) {
       return J({ error: 'Only the payee can verify this payment' }, 403);
     }
@@ -4820,9 +5471,11 @@ async function hTripAPI(req, env, subpath, method) {
   if (subpath === 'set-friend-upi' && method === 'POST') {
     if (!loggedInUser && !adminSes) return J({ error: 'Unauthorized' }, 401);
     const body = await req.json().catch(() => ({}));
-    const { targetUsername, upiId } = body;
+    const { targetUsername, upiId, folderId, driveId: bodyDriveId } = body;
     if (!targetUsername || !upiId) return J({ error: 'Missing target username or UPI' }, 400);
-    const targetUser = (db.tripUsers || []).find(u => u.username.toLowerCase() === targetUsername.toLowerCase());
+    const driveId = resolveTripDriveId(db, folderId, bodyDriveId || loggedInDriveId);
+    const driveUsers = getDriveTripUsers(db, driveId);
+    const targetUser = driveUsers.find(u => u.username.toLowerCase() === targetUsername.toLowerCase());
     if (!targetUser) return J({ error: 'User not found' }, 404);
     targetUser.upiId = String(upiId).trim();
     await uSet(env, 'td:db', db);
@@ -4836,12 +5489,14 @@ async function hTripAPI(req, env, subpath, method) {
     const { folderId, forUser, amount, note } = body;
     if (!folderId || !forUser || !amount) return J({ error: 'Missing concession fields' }, 400);
 
+    const driveId = resolveTripDriveId(db, folderId, loggedInDriveId);
     if (!db.tripData[folderId]) {
-      db.tripData[folderId] = { folderId, bills: [], settlements: [], concessions: [] };
+      db.tripData[folderId] = { folderId, driveId, bills: [], settlements: [], concessions: [] };
     }
 
-    const byUserObj = (db.tripUsers || []).find(u => u.username === (loggedInUser || 'admin'));
-    const forUserObj = (db.tripUsers || []).find(u => u.username.toLowerCase() === forUser.toLowerCase());
+    const driveUsers = getDriveTripUsers(db, driveId);
+    const byUserObj = driveUsers.find(u => u.username.toLowerCase() === (loggedInUser || 'admin').toLowerCase());
+    const forUserObj = driveUsers.find(u => u.username.toLowerCase() === forUser.toLowerCase());
 
     const newConcession = {
       id: uid(),
@@ -4861,13 +5516,15 @@ async function hTripAPI(req, env, subpath, method) {
     return J({ ok: true, concession: newConcession });
   }
 
-  // Rename trip title
+  // Rename / Create trip title
   if (subpath === 'rename' && method === 'POST') {
     if (!loggedInUser && !adminSes) return J({ error: 'Unauthorized' }, 401);
     const body = await req.json().catch(() => ({}));
-    const { folderId, newName } = body;
+    const { folderId, newName, driveId: bodyDriveId } = body;
     if (!folderId || !newName) return J({ error: 'Missing fields' }, 400);
-    if (!db.tripData[folderId]) db.tripData[folderId] = { folderId, bills: [], settlements: [], concessions: [] };
+    const driveId = resolveTripDriveId(db, folderId, bodyDriveId || loggedInDriveId);
+    if (!db.tripData[folderId]) db.tripData[folderId] = { folderId, driveId, bills: [], settlements: [], concessions: [] };
+    db.tripData[folderId].driveId = driveId;
     db.tripData[folderId].tripName = String(newName).trim();
     await uSet(env, 'td:db', db);
     return J({ ok: true, tripName: db.tripData[folderId].tripName });
@@ -4898,7 +5555,8 @@ async function hTripAPI(req, env, subpath, method) {
     const body = await req.json().catch(() => ({}));
     const { oldPassword, newPassword } = body;
     if (!newPassword || newPassword.length < 3) return J({ error: 'Password must be at least 3 characters' }, 400);
-    const user = (db.tripUsers || []).find(u => u.username === loggedInUser);
+    const driveUsers = getDriveTripUsers(db, loggedInDriveId || DEFAULT_TRIP_DRIVE_ID);
+    const user = driveUsers.find(u => u.username.toLowerCase() === loggedInUser.toLowerCase());
     if (!user) return J({ error: 'User not found' }, 404);
     if (oldPassword) {
       const oldHash = await sha256(oldPassword);
@@ -4912,154 +5570,220 @@ async function hTripAPI(req, env, subpath, method) {
     return J({ ok: true, message: 'Password updated successfully' });
   }
 
-    // 11. Admin trip users panel: GET /api/trip/admin-users
+  // 11. Admin trip users panel: GET /api/trip/admin-users (Drive-wise Users, Folders, Bills, Photos & Deleted Users)
   if (subpath === 'admin-users' && method === 'GET') {
     if (!adminSes) return J({ error: 'Admin only' }, 401);
 
-    // Compute lifetime statistics across all trips in db.tripData
-    const lifetimeStats = {};
-    (db.tripUsers || []).forEach(u => {
-      const un = u.username.toLowerCase();
-      lifetimeStats[un] = {
-        lifetimePaid: 0,
-        lifetimeShare: 0,
-        lifetimeSettledDelta: 0,
-        billsCreatedCount: 0
-      };
-    });
+    const drivesList = (db.drives || []).map(d => ({
+      id: d.id,
+      name: d.name,
+      email: d.email,
+      color: d.color || '#007aff'
+    }));
 
-    const tripFoldersList = [];
-    let totalLifetimeExpenses = 0;
-    let totalLifetimeSettled = 0;
+    const buildDriveReport = (dId) => {
+      const dUsers = getDriveTripUsers(db, dId);
+      const dDeletedUsers = (db.deletedTripUsers || []).filter(u => (u.driveId || DEFAULT_TRIP_DRIVE_ID) === dId);
+      const lifetimeStats = {};
+      const billsByUser = {};
+      dUsers.forEach(u => {
+        const un = u.username.toLowerCase();
+        lifetimeStats[un] = { lifetimePaid: 0, lifetimeShare: 0, lifetimeSettledDelta: 0, billsCreatedCount: 0 };
+        billsByUser[un] = [];
+      });
 
-    Object.keys(db.tripData || {}).forEach(folderId => {
-      const trip = db.tripData[folderId];
-      if (!trip) return;
-      const folderObj = (db.folders || []).find(f => f.id === folderId);
-      const tripTitle = trip.tripName || (folderObj ? folderObj.name : 'Trip ' + folderId);
-      let tripTotal = 0;
-      let tripSettled = 0;
+      const tripFoldersList = [];
+      const receipts = [];
+      let totalLifetimeExpenses = 0;
+      let totalLifetimeSettled = 0;
 
-      (trip.bills || []).forEach(b => {
-        const amt = parseFloat(b.amount) || 0;
-        tripTotal += amt;
-        const payerUn = (b.paidBy || '').toLowerCase();
-        if (lifetimeStats[payerUn]) {
-          lifetimeStats[payerUn].lifetimePaid += amt;
-          lifetimeStats[payerUn].billsCreatedCount++;
-        }
-        const splits = (b.splitMembers || (db.tripUsers || []).map(x => x.username)).map(x => x.toLowerCase());
-        const perHead = amt / (splits.length || 1);
-        splits.forEach(memberUn => {
-          if (lifetimeStats[memberUn]) {
-            lifetimeStats[memberUn].lifetimeShare += perHead;
+      Object.keys(db.tripData || {}).forEach(folderId => {
+        const trip = db.tripData[folderId];
+        if (!trip) return;
+        const tDriveId = resolveTripDriveId(db, folderId, trip.driveId);
+        if (tDriveId !== dId) return;
+
+        const folderObj = (db.folders || []).find(f => f.id === folderId);
+        const tripTitle = trip.tripName || (folderObj ? folderObj.name : 'Trip ' + folderId);
+        let tripTotal = 0;
+        let tripSettled = 0;
+
+        (trip.bills || []).forEach(b => {
+          const amt = parseFloat(b.amount) || 0;
+          tripTotal += amt;
+          const payerUn = (b.paidBy || '').toLowerCase();
+          if (lifetimeStats[payerUn]) {
+            lifetimeStats[payerUn].lifetimePaid += amt;
+            lifetimeStats[payerUn].billsCreatedCount++;
+          }
+          const splits = (b.splitMembers || dUsers.map(x => x.username)).map(x => x.toLowerCase());
+          const perHead = amt / (splits.length || 1);
+          splits.forEach(memberUn => {
+            if (lifetimeStats[memberUn]) lifetimeStats[memberUn].lifetimeShare += perHead;
+          });
+
+          if (!billsByUser[payerUn]) billsByUser[payerUn] = [];
+          const receiptUrl = b.receiptImage || b.proofPhoto || null;
+          billsByUser[payerUn].push({
+            id: b.id,
+            title: b.title || 'Untitled Bill',
+            amount: amt,
+            folderId,
+            tripName: tripTitle,
+            date: b.date || new Date().toISOString(),
+            receiptImage: receiptUrl,
+            proofPhoto: receiptUrl,
+            splitMembers: b.splitMembers || []
+          });
+          if (receiptUrl) {
+            receipts.push({
+              id: b.id,
+              title: b.title || 'Untitled Bill',
+              amount: amt,
+              paidByName: b.paidByName || b.paidBy,
+              tripName: tripTitle,
+              folderId,
+              date: b.date || new Date().toISOString(),
+              receiptImage: receiptUrl,
+              isDeletedUser: false
+            });
+          }
+        });
+
+        (trip.settlements || []).forEach(s => {
+          if (s.status === 'verified') {
+            const amt = parseFloat(s.amount) || 0;
+            tripSettled += amt;
+            const fromUn = (s.fromUser || '').toLowerCase();
+            const toUn = (s.toUser || '').toLowerCase();
+            if (lifetimeStats[fromUn]) lifetimeStats[fromUn].lifetimeSettledDelta += amt;
+            if (lifetimeStats[toUn]) lifetimeStats[toUn].lifetimeSettledDelta -= amt;
+          }
+        });
+
+        (trip.concessions || []).forEach(c => {
+          const amt = parseFloat(c.amount) || 0;
+          const forUn = (c.forUser || '').toLowerCase();
+          const byUn = (c.byUser || '').toLowerCase();
+          if (lifetimeStats[forUn]) lifetimeStats[forUn].lifetimeSettledDelta += amt;
+          if (lifetimeStats[byUn]) lifetimeStats[byUn].lifetimeSettledDelta -= amt;
+        });
+
+        totalLifetimeExpenses += tripTotal;
+        totalLifetimeSettled += tripSettled;
+
+        tripFoldersList.push({
+          folderId,
+          driveId: dId,
+          name: tripTitle,
+          membersCount: Array.isArray(trip.members) ? trip.members.length : 0,
+          totalExpenses: Math.round(tripTotal),
+          totalSettled: Math.round(tripSettled),
+          remainingDue: Math.max(0, Math.round(tripTotal - tripSettled)),
+          billsCount: (trip.bills || []).length
+        });
+      });
+
+      // Include deleted users' archived bills' receipts in admin receipts archive too
+      dDeletedUsers.forEach(du => {
+        (du.archivedBills || []).forEach(ab => {
+          const rUrl = ab.receiptImage || ab.proofPhoto || null;
+          if (rUrl) {
+            receipts.push({
+              id: ab.id,
+              title: ab.title || 'Archived Bill',
+              amount: parseFloat(ab.amount) || 0,
+              paidByName: du.name + ' (Deleted)',
+              tripName: ab.tripName || 'Archived Trip',
+              folderId: ab.folderId || '',
+              date: ab.date || du.deletedAt,
+              receiptImage: rUrl,
+              isDeletedUser: true
+            });
           }
         });
       });
 
-      (trip.settlements || []).forEach(s => {
-        if (s.status === 'verified') {
-          const amt = parseFloat(s.amount) || 0;
-          tripSettled += amt;
-          const fromUn = (s.fromUser || '').toLowerCase();
-          const toUn = (s.toUser || '').toLowerCase();
-          if (lifetimeStats[fromUn]) lifetimeStats[fromUn].lifetimeSettledDelta += amt;
-          if (lifetimeStats[toUn]) lifetimeStats[toUn].lifetimeSettledDelta -= amt;
-        }
+      Object.keys(billsByUser).forEach(un => {
+        billsByUser[un].sort((a, b) => new Date(b.date) - new Date(a.date));
+      });
+      receipts.sort((a, b) => new Date(b.date) - new Date(a.date));
+
+      const usersWithStats = dUsers.map(u => {
+        const un = u.username.toLowerCase();
+        const st = lifetimeStats[un] || { lifetimePaid: 0, lifetimeShare: 0, lifetimeSettledDelta: 0, billsCreatedCount: 0 };
+        const net = (st.lifetimePaid - st.lifetimeShare) + st.lifetimeSettledDelta;
+        return {
+          id: u.id,
+          driveId: dId,
+          name: u.name,
+          username: u.username,
+          password: u.rawPasswordHint || u.username.toUpperCase(),
+          upiId: u.upiId || '',
+          hasQr: !!u.qrDataUrl,
+          lifetimePaid: Math.round(st.lifetimePaid),
+          lifetimeShare: Math.round(st.lifetimeShare),
+          lifetimeNet: Math.round(net),
+          lifetimeStatus: net > 1 ? 'gets' : (net < -1 ? 'owes' : 'settled'),
+          billsCreatedCount: st.billsCreatedCount
+        };
       });
 
-      (trip.concessions || []).forEach(c => {
-        const amt = parseFloat(c.amount) || 0;
-        const forUn = (c.forUser || '').toLowerCase();
-        const byUn = (c.byUser || '').toLowerCase();
-        if (lifetimeStats[forUn]) lifetimeStats[forUn].lifetimeSettledDelta += amt;
-        if (lifetimeStats[byUn]) lifetimeStats[byUn].lifetimeSettledDelta -= amt;
-      });
+      // Also include Drive explorer folders count for reference
+      const driveFoldersCount = (db.folders || []).filter(f => !f.trashed && !f.destroyed && f.driveId === dId).length;
+      const driveFilesCount = (db.files || []).filter(f => !f.trashed && !f.destroyed && f.driveId === dId).length;
 
-      totalLifetimeExpenses += tripTotal;
-      totalLifetimeSettled += tripSettled;
-
-      tripFoldersList.push({
-        folderId,
-        name: tripTitle,
-        totalExpenses: Math.round(tripTotal),
-        totalSettled: Math.round(tripSettled),
-        remainingDue: Math.max(0, Math.round(tripTotal - tripSettled)),
-        billsCount: (trip.bills || []).length
-      });
-    });
-
-    // Group all bills by user sorted by date descending (newest first)
-    const billsByUser = {};
-    (db.tripUsers || []).forEach(u => {
-      billsByUser[u.username.toLowerCase()] = [];
-    });
-    Object.keys(db.tripData || {}).forEach(folderId => {
-      const trip = db.tripData[folderId];
-      if (!trip) return;
-      const folderObj = (db.folders || []).find(f => f.id === folderId);
-      const tripTitle = trip.tripName || (folderObj ? folderObj.name : 'Trip ' + folderId);
-      (trip.bills || []).forEach(b => {
-        const payerUn = (b.paidBy || '').toLowerCase();
-        if (!billsByUser[payerUn]) billsByUser[payerUn] = [];
-        billsByUser[payerUn].push({
-          id: b.id,
-          title: b.title || 'Untitled Bill',
-          amount: parseFloat(b.amount) || 0,
-          folderId: folderId,
-          tripName: tripTitle,
-          date: b.date || new Date().toISOString(),
-          receiptImage: b.receiptImage || b.proofPhoto || null,
-          proofPhoto: b.receiptImage || b.proofPhoto || null,
-          splitMembers: b.splitMembers || []
-        });
-      });
-    });
-    Object.keys(billsByUser).forEach(un => {
-      billsByUser[un].sort((a, b) => new Date(b.date) - new Date(a.date));
-    });
-
-    const usersWithStats = (db.tripUsers || []).map(u => {
-      const un = u.username.toLowerCase();
-      const st = lifetimeStats[un] || { lifetimePaid: 0, lifetimeShare: 0, lifetimeSettledDelta: 0, billsCreatedCount: 0 };
-      const net = (st.lifetimePaid - st.lifetimeShare) + st.lifetimeSettledDelta;
       return {
-        id: u.id,
-        name: u.name,
-        username: u.username,
-        password: u.rawPasswordHint || u.username.toUpperCase(),
-        upiId: u.upiId || '',
-        hasQr: !!u.qrDataUrl,
-        lifetimePaid: Math.round(st.lifetimePaid),
-        lifetimeShare: Math.round(st.lifetimeShare),
-        lifetimeNet: Math.round(net),
-        lifetimeStatus: net > 1 ? 'gets' : (net < -1 ? 'owes' : 'settled'),
-        billsCreatedCount: st.billsCreatedCount
+        driveId: dId,
+        users: usersWithStats,
+        deletedUsers: dDeletedUsers,
+        trips: tripFoldersList,
+        billsByUser,
+        receipts,
+        summary: {
+          totalLifetimeExpenses: Math.round(totalLifetimeExpenses),
+          totalLifetimeSettled: Math.round(totalLifetimeSettled),
+          totalLifetimeDue: Math.max(0, Math.round(totalLifetimeExpenses - totalLifetimeSettled)),
+          usersCount: usersWithStats.length,
+          deletedUsersCount: dDeletedUsers.length,
+          tripsCount: tripFoldersList.length,
+          receiptsCount: receipts.length,
+          driveFoldersCount,
+          driveFilesCount
+        }
       };
+    };
+
+    const byDrive = {};
+    drivesList.forEach(d => {
+      byDrive[d.id] = buildDriveReport(d.id);
     });
+    const reqDrive = url.searchParams.get('driveId') || DEFAULT_TRIP_DRIVE_ID;
+    const activeReport = byDrive[reqDrive] || byDrive[drivesList[0]?.id] || buildDriveReport(DEFAULT_TRIP_DRIVE_ID);
 
     return J({
-      users: usersWithStats,
-      trips: tripFoldersList,
-      billsByUser: billsByUser,
-      summary: {
-        totalLifetimeExpenses: Math.round(totalLifetimeExpenses),
-        totalLifetimeSettled: Math.round(totalLifetimeSettled),
-        totalLifetimeDue: Math.max(0, Math.round(totalLifetimeExpenses - totalLifetimeSettled)),
-        usersCount: usersWithStats.length
-      }
+      drives: drivesList.map(d => ({
+        ...d,
+        summary: byDrive[d.id]?.summary || {}
+      })),
+      selectedDriveId: reqDrive,
+      byDrive,
+      ...activeReport
     });
   }
 
-  // 12. Admin trip users panel: POST /api/trip/admin-users (Create new user or reset pass)
+  // 12. Admin trip users panel: POST /api/trip/admin-users (Create user or reset pass for a drive)
   if (subpath === 'admin-users' && method === 'POST') {
     if (!adminSes) return J({ error: 'Admin only' }, 401);
     const body = await req.json().catch(() => ({}));
-    const { name, username, password } = body;
+    const { name, username, password, driveId: bodyDriveId } = body;
     if (!name || !username || !password) return J({ error: 'Missing fields' }, 400);
 
-    const un = username.toLowerCase().trim();
-    let user = (db.tripUsers || []).find(u => u.username === un);
+    const driveId = bodyDriveId || DEFAULT_TRIP_DRIVE_ID;
+    const un = username.toLowerCase().trim().replace(/[^a-z0-9_]/g, '');
+    if (!un) return J({ error: 'Invalid username' }, 400);
+
+    let user = (db.tripUsers || []).find(u => u.username.toLowerCase() === un && (u.driveId || DEFAULT_TRIP_DRIVE_ID) === driveId);
     if (user) {
       user.name = name.trim();
       user.passwordHash = await sha256(password);
@@ -5067,6 +5791,7 @@ async function hTripAPI(req, env, subpath, method) {
     } else {
       user = {
         id: uid(),
+        driveId,
         name: name.trim(),
         username: un,
         passwordHash: await sha256(password),
@@ -5079,6 +5804,139 @@ async function hTripAPI(req, env, subpath, method) {
     }
     await uSet(env, 'td:db', db);
     return J({ ok: true, user });
+  }
+
+  // 12b. POST /api/trip/admin-edit-user — Admin edits user's display name, username, password, and UPI
+  if (subpath === 'admin-edit-user' && method === 'POST') {
+    if (!adminSes) return J({ error: 'Admin only' }, 401);
+    const body = await req.json().catch(() => ({}));
+    const { userId, oldUsername, name, username, password, upiId, driveId: bodyDriveId } = body;
+    const driveId = bodyDriveId || DEFAULT_TRIP_DRIVE_ID;
+
+    let user = (db.tripUsers || []).find(u => (userId && u.id === userId) || (oldUsername && u.username.toLowerCase() === oldUsername.toLowerCase() && (u.driveId || DEFAULT_TRIP_DRIVE_ID) === driveId));
+    if (!user) return J({ error: 'User not found' }, 404);
+
+    const prevUn = user.username.toLowerCase();
+    const nextUn = username ? String(username).trim().toLowerCase().replace(/[^a-z0-9_]/g, '') : prevUn;
+    if (!nextUn) return J({ error: 'Username must contain letters or numbers' }, 400);
+
+    if (nextUn !== prevUn) {
+      const clash = (db.tripUsers || []).find(u => u.id !== user.id && u.username.toLowerCase() === nextUn && (u.driveId || DEFAULT_TRIP_DRIVE_ID) === (user.driveId || DEFAULT_TRIP_DRIVE_ID));
+      if (clash) return J({ error: 'Username @' + nextUn + ' is already taken in this drive' }, 409);
+      user.username = nextUn;
+
+      // Cascade username update across trips in this drive
+      const uDriveId = user.driveId || DEFAULT_TRIP_DRIVE_ID;
+      Object.keys(db.tripData || {}).forEach(fid => {
+        const t = db.tripData[fid];
+        if (!t || resolveTripDriveId(db, fid, t.driveId) !== uDriveId) return;
+        if (Array.isArray(t.members)) {
+          t.members = t.members.map(m => m.toLowerCase() === prevUn ? nextUn : m);
+        }
+        (t.bills || []).forEach(b => {
+          if ((b.paidBy || '').toLowerCase() === prevUn) {
+            b.paidBy = nextUn;
+            if (name && name.trim()) b.paidByName = name.trim();
+          }
+          if (Array.isArray(b.splitMembers)) {
+            b.splitMembers = b.splitMembers.map(m => m.toLowerCase() === prevUn ? nextUn : m);
+          }
+        });
+        (t.settlements || []).forEach(s => {
+          if ((s.fromUser || '').toLowerCase() === prevUn) s.fromUser = nextUn;
+          if ((s.toUser || '').toLowerCase() === prevUn) s.toUser = nextUn;
+        });
+        (t.concessions || []).forEach(c => {
+          if ((c.forUser || '').toLowerCase() === prevUn) c.forUser = nextUn;
+          if ((c.byUser || '').toLowerCase() === prevUn) c.byUser = nextUn;
+        });
+      });
+    }
+
+    if (name && name.trim()) user.name = name.trim();
+    if (upiId !== undefined) user.upiId = String(upiId).trim();
+    if (password && password.trim().length >= 3) {
+      user.passwordHash = await sha256(password.trim());
+      user.rawPasswordHint = password.trim();
+    }
+
+    await uSet(env, 'td:db', db);
+    return J({ ok: true, user });
+  }
+
+  // 12c. POST /api/trip/admin-delete-user — Soft-delete user into Deleted Users archive (preserves bills & receipt images for Admin)
+  if (subpath === 'admin-delete-user' && method === 'POST') {
+    if (!adminSes) return J({ error: 'Admin only' }, 401);
+    const body = await req.json().catch(() => ({}));
+    const { userId, username, driveId: bodyDriveId } = body;
+    const driveId = bodyDriveId || DEFAULT_TRIP_DRIVE_ID;
+
+    const idx = (db.tripUsers || []).findIndex(u => (userId && u.id === userId) || (username && u.username.toLowerCase() === username.toLowerCase() && (u.driveId || DEFAULT_TRIP_DRIVE_ID) === driveId));
+    if (idx === -1) return J({ error: 'User not found' }, 404);
+
+    const user = db.tripUsers[idx];
+    const targetUn = user.username.toLowerCase();
+    const uDriveId = user.driveId || DEFAULT_TRIP_DRIVE_ID;
+    const archivedBills = [];
+
+    // Move their paid bills into archivedBills and remove user from active trip members/splits
+    Object.keys(db.tripData || {}).forEach(fid => {
+      const t = db.tripData[fid];
+      if (!t || resolveTripDriveId(db, fid, t.driveId) !== uDriveId) return;
+      const folderObj = (db.folders || []).find(f => f.id === fid);
+      const tripName = t.tripName || (folderObj ? folderObj.name : 'Trip ' + fid);
+
+      if (Array.isArray(t.members)) {
+        t.members = t.members.filter(m => m.toLowerCase() !== targetUn);
+      }
+      if (Array.isArray(t.bills)) {
+        const keptBills = [];
+        for (const b of t.bills) {
+          if ((b.paidBy || '').toLowerCase() === targetUn) {
+            archivedBills.push({
+              ...b,
+              folderId: fid,
+              tripName
+            });
+          } else {
+            if (Array.isArray(b.splitMembers)) {
+              b.splitMembers = b.splitMembers.filter(m => m.toLowerCase() !== targetUn);
+            }
+            keptBills.push(b);
+          }
+        }
+        t.bills = keptBills;
+      }
+      if (Array.isArray(t.settlements)) {
+        t.settlements = t.settlements.filter(s => (s.fromUser || '').toLowerCase() !== targetUn && (s.toUser || '').toLowerCase() !== targetUn);
+      }
+    });
+
+    db.tripUsers.splice(idx, 1);
+    db.deletedTripUsers.unshift({
+      id: user.id,
+      driveId: uDriveId,
+      name: user.name,
+      username: user.username,
+      upiId: user.upiId || '',
+      rawPasswordHint: user.rawPasswordHint || '',
+      deletedAt: new Date().toISOString(),
+      archivedBills
+    });
+
+    await uSet(env, 'td:db', db);
+    return J({ ok: true, archivedBillsCount: archivedBills.length });
+  }
+
+  // 12d. POST /api/trip/admin-purge-deleted-user — Permanently delete user from Deleted Users archive
+  if (subpath === 'admin-purge-deleted-user' && method === 'POST') {
+    if (!adminSes) return J({ error: 'Admin only' }, 401);
+    const body = await req.json().catch(() => ({}));
+    const { userId } = body;
+    if (!userId) return J({ error: 'userId required' }, 400);
+    db.deletedTripUsers = (db.deletedTripUsers || []).filter(u => u.id !== userId);
+    await uSet(env, 'td:db', db);
+    return J({ ok: true });
   }
 
   // 12. POST /api/trip/scan-receipt — Groq Vision AI receipt & bill parser
@@ -5389,6 +6247,10 @@ export async function onRequest(ctx){
   try{
     if(p==='admin/raw-drive-files'&&m==='GET')return hRawDriveFiles(request,env);
     if(p==='admin/sync-drive-files'&&(m==='POST'||m==='GET'))return hSyncDriveFiles(request,env);
+    if(p==='admin/upstash-config'&&(m==='GET'||m==='POST'))return hAdminUpstashConfig(request,env);
+    if(p==='admin/backfill-thumbs'&&m==='POST')return hAdminBackfillThumbs(request,env);
+    if(p==='thumbs/pack'&&m==='GET')return hGetThumbPack(request,env);
+    if(p==='thumbs/batch-save'&&m==='POST')return hBatchSaveThumbs(request,env);
     if(p.startsWith('trip/'))return hTripAPI(request,env,p.replace(/^trip\//,''),m);
     if(p==='auth/login'&&m==='POST')return hAL(request,env);
     if(p==='auth/user-login'&&m==='POST')return hUL(request,env);
@@ -5400,6 +6262,7 @@ export async function onRequest(ctx){
     if(p.startsWith('drives/scan/')&&m==='POST')return hScanDrive(request,env,p.replace('drives/scan/',''));
     if(p.startsWith('drives/')&&m==='DELETE')return hDD(request,env,p.replace('drives/',''));
     if(p==='upload/init'&&m==='POST')return hUI(request,env);
+    if(p==='upload/batch-init'&&m==='POST')return hUBI(request,env);
     if(p==='upload/chunk'&&m==='PUT')return hUChunk(request,env);
     if(p==='upload/complete'&&m==='POST')return hUC(request,env);
     if(p==='upload/batch-complete'&&m==='POST')return hUBC(request,env);

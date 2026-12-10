@@ -163,17 +163,20 @@
       <!-- Trip Header Bar -->
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5">
         <div>
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
             <span class="text-xl">🏖️</span>
             <div class="flex items-center gap-2">
-              <h2 id="heroTripTitle" class="text-lg sm:text-2xl font-bold text-[var(--text)] tracking-tight">Kenjalgad 3 sep 26</h2>
+              <h2 id="heroTripTitle" class="text-lg sm:text-2xl font-bold text-[var(--text)] tracking-tight">Trip Expenses</h2>
               <button onclick="promptRenameTrip()" class="text-[var(--text-muted)] hover:text-[var(--clay-light)] transition text-xs" title="Edit trip name">
                 <i class="fas fa-pen"></i>
               </button>
             </div>
             <span class="bg-[#c96b32]/20 text-[#e0834a] text-xs px-2.5 py-0.5 rounded-full border border-[#c96b32]/30 font-semibold" id="heroMembersCount">
-              7 Members
+              0 Members
             </span>
+            <button id="btnHeaderAddMember" onclick="openAddMemberModal()" class="tap-active inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/5 hover:bg-white/15 text-[#e0834a] font-bold text-xs border border-[#c96b32]/40 transition" title="Add friend to this trip">
+              <i class="fas fa-user-plus text-[10px]"></i> + Add Friend
+            </button>
           </div>
           <p class="text-xs text-[var(--text-muted)] mt-1">Expenses, shared budget, and live settlement tracker</p>
         </div>
@@ -216,9 +219,6 @@
             <span class="font-bold uppercase tracking-wider text-[var(--text-muted)] text-[11px]">
               Group Members Status (<span id="membersCountSummaryText">0</span> Friends)
             </span>
-            <button id="btnHeaderAddMember" onclick="openAddMemberModal()" class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-xl bg-white/5 hover:bg-white/10 text-[#e0834a] font-bold text-[11px] border border-white/10 transition" title="Add another friend to this trip">
-              <i class="fas fa-user-plus text-[10px]"></i> + Add Friend
-            </button>
           </div>
           <span id="whoAreYouHint" class="text-[11px] text-[var(--clay-light)]">Tap any member to view their status</span>
         </div>
@@ -407,6 +407,10 @@
           <label class="block text-[11px] font-bold text-[var(--text-muted)] uppercase mb-1">UPI ID (Optional)</label>
           <input type="text" id="regUpi" placeholder="e.g. rohan@okaxis" class="w-full bg-[var(--bg-surface)] border border-[var(--border)] rounded-xl px-3 py-2 text-xs text-white placeholder-[var(--text-muted)] focus:outline-none focus:border-[#c96b32]">
         </div>
+        <label class="flex items-center gap-2 p-2 rounded-xl bg-[var(--bg)] border border-[var(--border)] cursor-pointer text-xs text-white">
+          <input type="checkbox" id="regAddToTripChk" checked class="w-4 h-4 accent-[#c96b32] rounded">
+          <span>Also add me as a member of this trip</span>
+        </label>
         <button type="submit" id="regSubmitBtn" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#c96b32] to-[#b35922] hover:from-[#d6763a] hover:to-[#c26228] text-white font-bold text-xs shadow-md transition flex items-center justify-center gap-1.5 mt-2">
           <i class="fas fa-check"></i> <span>Create Account & Sign In</span>
         </button>
@@ -580,7 +584,8 @@
           </div>
           <input type="number" id="payCustomAmount" oninput="updatePayDeepLink()" class="w-full bg-[var(--bg-surface)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-white font-bold text-emerald-400 text-sm focus:outline-none focus:border-[#c96b32]">
           
-          <input type="text" id="payNoteInput" placeholder="UTR or note (e.g. Paid via GPay)" class="w-full bg-[var(--bg-surface)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-white text-xs focus:outline-none focus:border-[#c96b32]">
+          <label class="block text-[11px] font-semibold text-amber-300 pt-1">UTR ID / Payment Note <span class="text-rose-400">*</span> (Required)</label>
+          <input type="text" id="payNoteInput" required placeholder="Enter UTR ID or note (e.g. Paid via GPay UTR 4123...)" class="w-full bg-[var(--bg-surface)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-white text-xs focus:outline-none focus:border-[#c96b32]">
           
           <button onclick="submitMarkPaid()" id="markPaidBtn" class="tap-active w-full bg-[#c96b32] hover:bg-[#b35922] text-white font-bold text-xs py-2 rounded-lg transition flex items-center justify-center gap-1.5">
             <i class="fas fa-check-circle"></i> Submit Payment for Verification
@@ -761,15 +766,45 @@
           <div id="profileQrBox" class="border-2 border-dashed border-[var(--border)] rounded-xl p-3 text-center bg-[var(--bg)]/50 relative">
             <div id="profileQrPrompt">
               <i class="fas fa-qrcode text-2xl text-emerald-400/60 mb-1"></i>
-              <p class="text-[var(--text-muted)] text-[11px]">Upload QR to auto-extract UPI ID</p>
+              <p class="text-[var(--text-muted)] text-[11px]">Upload QR to auto-crop & extract UPI ID</p>
             </div>
             <img id="profileQrThumb" class="hidden max-h-36 mx-auto rounded-lg shadow-md mt-1 border border-stone-700">
+            <button type="button" id="btnReopenQrCrop" onclick="openQrCropperForCurrent()" class="hidden mt-2 px-3 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-emerald-300 text-[11px] font-bold inline-flex items-center gap-1 transition">
+              <i class="fas fa-crop-simple"></i> Crop QR Area
+            </button>
           </div>
         </div>
 
         <button onclick="submitProfileSettings()" id="saveProfileBtn" class="tap-active w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 rounded-xl shadow-lg transition">
           Save Settings
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CROP QR CODE -->
+  <div id="qrCropModal" class="hidden fixed inset-0 z-[60] bg-black/90 backdrop-blur-md flex items-center justify-center p-4">
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl max-w-sm w-full p-4 shadow-2xl space-y-3">
+      <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5">
+        <h3 class="font-bold text-white text-sm flex items-center gap-2">
+          <i class="fas fa-crop-simple text-emerald-400"></i> Crop UPI QR Code
+        </h3>
+        <button onclick="closeQrCropModal()" class="text-[var(--text-muted)] hover:text-white p-1"><i class="fas fa-times"></i></button>
+      </div>
+      <p class="text-[11px] text-[var(--text-muted)]">Drag the image and zoom in so ONLY the QR code fills the bright square.</p>
+      <div class="relative mx-auto w-[260px] h-[260px] rounded-xl overflow-hidden bg-black border-2 border-emerald-400 shadow-lg touch-none select-none cursor-move" id="qrCropViewport">
+        <canvas id="qrCropCanvas" width="260" height="260" class="w-full h-full block"></canvas>
+      </div>
+      <div class="space-y-1">
+        <div class="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+          <span><i class="fas fa-magnifying-glass-plus text-emerald-400 mr-1"></i> Zoom</span>
+          <button type="button" onclick="resetQrCropView()" class="text-emerald-400 hover:underline font-semibold">Reset Center</button>
+        </div>
+        <input type="range" id="qrCropZoom" min="0.5" max="5" step="0.05" value="1" oninput="updateQrCropZoom(this.value)" class="w-full accent-emerald-500">
+      </div>
+      <div class="grid grid-cols-2 gap-2 pt-1">
+        <button type="button" onclick="useOriginalUncroppedQr()" class="py-2 rounded-xl bg-[var(--bg)] hover:bg-[var(--card-hover)] border border-[var(--border)] text-white text-xs font-semibold">Use Full Photo</button>
+        <button type="button" onclick="applyQrCrop()" class="py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow"><i class="fas fa-check"></i> Crop & Save QR</button>
       </div>
     </div>
   </div>
@@ -821,7 +856,8 @@
     var API = '/api/trip';
     var state = {
       curFolderId: null,
-      curTripName: 'Kenjalgad 3 sep 26',
+      curDriveId: null,
+      curTripName: 'Trip Expenses',
       tripData: null,
       currentUser: null,
       token: localStorage.getItem('td_trip_token') || null,
@@ -855,10 +891,13 @@
     window.addEventListener('DOMContentLoaded', async function() {
       var params = new URLSearchParams(window.location.search);
       state.curFolderId = params.get('folder') || params.get('id') || 'general';
+      state.curDriveId = params.get('drive') || params.get('driveId') || null;
 
+      await loadTripData();
       if (state.token) {
         try {
-          var me = await apiFetch('me');
+          var meUrl = 'me?folderId=' + encodeURIComponent(state.curFolderId) + (state.curDriveId ? '&driveId=' + encodeURIComponent(state.curDriveId) : '');
+          var me = await apiFetch(meUrl);
           if (me && me.ok && me.user) {
             state.currentUser = me.user;
           } else {
@@ -870,15 +909,22 @@
         }
       }
       updateAuthUI();
-      await loadTripData();
+      renderHorizontalMemberBar();
+      renderUserAlerts();
+      renderSettlementsList();
+      renderMyBills();
+      renderMyPayments();
+      renderFriendsQrVault();
     });
 
     async function loadTripData() {
       try {
-        var d = await apiFetch('data?folderId=' + encodeURIComponent(state.curFolderId));
+        var q = 'data?folderId=' + encodeURIComponent(state.curFolderId) + (state.curDriveId ? '&driveId=' + encodeURIComponent(state.curDriveId) : '');
+        var d = await apiFetch(q);
         if (d) {
           state.tripData = d;
-          state.curTripName = d.folderName || 'Kenjalgad 3 sep 26';
+          if (d.driveId) state.curDriveId = d.driveId;
+          state.curTripName = d.folderName || 'Trip Expenses';
           state.users = d.users || [];
           $('navTripTitleText').textContent = state.curTripName;
           $('heroTripTitle').textContent = state.curTripName;
@@ -909,10 +955,10 @@
       var newFolderId = 'trip_' + Date.now().toString(36);
       apiFetch('rename', {
         method: 'POST',
-        body: JSON.stringify({ folderId: newFolderId, newName: tripName.trim() })
+        body: JSON.stringify({ folderId: newFolderId, newName: tripName.trim(), driveId: state.curDriveId })
       }).then(function(res) {
         if (res && res.ok) {
-          window.location.href = '/trip?folder=' + encodeURIComponent(newFolderId);
+          window.location.href = '/trip?folder=' + encodeURIComponent(newFolderId) + (state.curDriveId ? '&drive=' + encodeURIComponent(state.curDriveId) : '');
         } else {
           toast(res ? (res.error || 'Failed to create trip') : 'Failed', 'error');
         }
@@ -973,6 +1019,8 @@
     }
 
     function openCreateUserModal() {
+      var chk = $('regAddToTripChk');
+      if (chk) chk.checked = !(state.tripData && state.tripData.hasSelectedMembers === false);
       $('createUserModal').classList.remove('hidden');
       setTimeout(function() {
         var el = $('regName');
@@ -988,6 +1036,7 @@
       var username = $('regUsername').value.trim();
       var password = $('regPassword').value;
       var upiId = ($('regUpi').value || '').trim();
+      var addToTrip = $('regAddToTripChk') ? !!$('regAddToTripChk').checked : true;
 
       if (!name || !username || !password) {
         return toast('Please enter name, username, and password', 'warning');
@@ -1000,7 +1049,15 @@
       try {
         var res = await apiFetch('create-user', {
           method: 'POST',
-          body: JSON.stringify({ name: name, username: username, password: password, upiId: upiId })
+          body: JSON.stringify({
+            name: name,
+            username: username,
+            password: password,
+            upiId: upiId,
+            folderId: state.curFolderId,
+            driveId: state.curDriveId,
+            addToTrip: addToTrip
+          })
         });
         if (res && res.ok && res.token) {
           state.token = res.token;
@@ -1038,7 +1095,25 @@
     function renderLoginChips() {
       var container = $('loginUserChips');
       container.innerHTML = '';
-      (state.users || []).forEach(function(u) {
+
+      // Show ONLY added group members when members are selected for this trip!
+      var listToShow = state.users || [];
+      if (state.tripData && state.tripData.hasSelectedMembers !== false && Array.isArray(state.tripData.tripMembers) && state.tripData.tripMembers.length > 0) {
+        var allowed = state.tripData.tripMembers.map(function(m) { return m.toLowerCase(); });
+        listToShow = listToShow.filter(function(u) { return allowed.includes(u.username.toLowerCase()); });
+      }
+
+      if (!listToShow.length) {
+        container.innerHTML = '<div class="col-span-3 p-3 text-center text-[11px] text-[var(--text-muted)]">No friend accounts in this drive yet. Click <b class="text-[#e0834a]">Create User Account</b> below to sign up!</div>';
+        state.selectedLoginUser = null;
+        return;
+      }
+
+      if (state.selectedLoginUser && !listToShow.some(function(u){ return u.username === state.selectedLoginUser; })) {
+        state.selectedLoginUser = listToShow[0].username;
+      }
+
+      listToShow.forEach(function(u) {
         var isSel = state.selectedLoginUser === u.username;
         var btn = document.createElement('button');
         btn.className = 'tap-active p-2 rounded-xl text-center flex flex-col items-center justify-center gap-1 transition ' + 
@@ -1051,8 +1126,8 @@
         };
         container.appendChild(btn);
       });
-      if (!state.selectedLoginUser && state.users.length) {
-        state.selectedLoginUser = state.users[0].username;
+      if (!state.selectedLoginUser && listToShow.length) {
+        state.selectedLoginUser = listToShow[0].username;
         renderLoginChips();
       }
     }
@@ -1070,7 +1145,7 @@
       try {
         var res = await apiFetch('login', {
           method: 'POST',
-          body: JSON.stringify({ username: un, password: pass })
+          body: JSON.stringify({ username: un, password: pass, folderId: state.curFolderId, driveId: state.curDriveId })
         });
         if (res && res.ok && res.token) {
           state.token = res.token;
@@ -1158,13 +1233,14 @@
     function renderMetrics() {
       if (!state.tripData) return;
       var d = state.tripData;
+      var hasSelected = d.hasSelectedMembers !== false;
+      var count = hasSelected ? (Array.isArray(d.tripMembers) ? d.tripMembers.length : 0) : 0;
       $('metricTotal').textContent = '₹' + (d.totalExpenses || 0).toLocaleString();
-      var count = (state.users || []).length || 1;
-      var perHead = Math.round((d.totalExpenses || 0) / count);
+      var perHead = (count > 0 && (d.totalExpenses || 0) > 0) ? Math.round((d.totalExpenses || 0) / count) : 0;
       $('metricShare').textContent = '₹' + perHead.toLocaleString();
       $('metricSettled').textContent = '₹' + (d.totalSettled || 0).toLocaleString();
       $('metricRemaining').textContent = '₹' + (d.remainingDue || 0).toLocaleString();
-      $('heroMembersCount').textContent = count + ' Members';
+      $('heroMembersCount').textContent = count + (count === 1 ? ' Member' : ' Members');
       $('membersCountSummaryText').textContent = count;
       $('allBillsBadge').textContent = (d.bills || []).length;
     }
@@ -1281,7 +1357,8 @@
     }
 
     async function submitTripMembersSelection() {
-      if (!state.currentUser) {
+      var isFreshTrip = state.tripData && state.tripData.hasSelectedMembers === false && !(state.tripData.bills || []).length;
+      if (!isFreshTrip && !state.currentUser) {
         toast('Please login to confirm trip members', 'warning');
         openLoginModal();
         return;
@@ -1299,7 +1376,7 @@
       try {
         var res = await apiFetch('members', {
           method: 'POST',
-          body: JSON.stringify({ folderId: state.curFolderId, members: selected })
+          body: JSON.stringify({ folderId: state.curFolderId, driveId: state.curDriveId, members: selected })
         });
         if (res && res.ok) {
           toast('Trip members updated successfully! ✅', 'success');
@@ -1325,7 +1402,9 @@
       list.innerHTML = '';
 
       if (!missing.length) {
-        list.innerHTML = '<div class="p-4 text-center text-xs text-[var(--text-muted)] bg-[var(--bg)] rounded-xl border border-[var(--border)]"><i class="fas fa-check-double text-emerald-400 mb-1 block text-base"></i>All registered friends are already in this trip!</div>';
+        list.innerHTML = '<div class="p-4 text-center text-xs text-[var(--text-muted)] bg-[var(--bg)] rounded-xl border border-[var(--border)]"><i class="fas fa-check-double text-emerald-400 mb-1 block text-base"></i>' +
+          ((allUsers && allUsers.length) ? 'All registered friends in this drive are already in this trip!' : 'No friends registered in this drive yet. Use "Create User" to add accounts!') +
+          '</div>';
       } else {
         missing.forEach(function(u) {
           var item = document.createElement('div');
@@ -1352,7 +1431,8 @@
     }
 
     async function addSingleMemberToTrip(username, name) {
-      if (!state.currentUser) {
+      var isFreshTrip = state.tripData && state.tripData.hasSelectedMembers === false && !(state.tripData.bills || []).length;
+      if (!isFreshTrip && !state.currentUser) {
         toast('Please login to add a member', 'warning');
         openLoginModal();
         return;
@@ -1360,7 +1440,7 @@
       try {
         var res = await apiFetch('members/add', {
           method: 'POST',
-          body: JSON.stringify({ folderId: state.curFolderId, username: username })
+          body: JSON.stringify({ folderId: state.curFolderId, driveId: state.curDriveId, username: username })
         });
         if (res && res.ok) {
           toast(name + ' added to this trip! ✅', 'success');
@@ -1691,12 +1771,7 @@
         toast('Please enter ' + (target ? target.toName : 'friend') + '\'s UPI ID above first', 'warning');
         return;
       }
-      var amt = parseFloat($('payCustomAmount').value) || target.dueAmt || 0;
-      var noteInp = $('payNoteInput');
-      if (noteInp && !noteInp.value) {
-        noteInp.value = 'Paid via UPI App (₹' + amt + ')';
-      }
-      toast('Opening UPI Apps (PhonePe, GPay, Paytm, Kotak)... Submit verification below once paid!', 'info', 5000);
+      toast('Opening UPI Apps (PhonePe, GPay, Paytm, Kotak)... Enter your UTR ID / note below once paid!', 'info', 5000);
     }
 
     async function saveFriendUpiFromModal() {
@@ -1738,8 +1813,17 @@
     async function submitMarkPaid() {
       if (!state.currentPayTarget) return;
       var amt = parseFloat($('payCustomAmount').value);
-      var note = $('payNoteInput').value.trim();
+      var noteInp = $('payNoteInput');
+      var note = noteInp.value.trim();
       if (!amt || amt <= 0) return toast('Please enter a valid amount', 'warning');
+      if (note.length < 2) {
+        if (noteInp) {
+          noteInp.focus();
+          noteInp.classList.add('border-rose-500');
+          setTimeout(function() { noteInp.classList.remove('border-rose-500'); }, 2000);
+        }
+        return toast('Please enter a UTR ID or payment note before submitting!', 'warning');
+      }
 
       var btn = $('markPaidBtn');
       btn.disabled = true;
@@ -1752,7 +1836,7 @@
             folderId: state.curFolderId,
             toUser: state.currentPayTarget.toUser,
             amount: amt,
-            note: note || 'UPI Payment'
+            note: note
           })
         });
 
@@ -2174,7 +2258,9 @@
       reader.readAsDataURL(file);
     }
 
-    // ─── PROFILE & QR ─────────────────────────────────────────────────────────
+    // ─── PROFILE & QR (WITH INTERACTIVE CROPPER) ───────────────────────────────
+    var qrCropState = { img: null, rawDataUrl: null, zoom: 1, minZoom: 0.5, offsetX: 0, offsetY: 0, dragging: false, lastX: 0, lastY: 0 };
+
     function openProfileModal() {
       if (!state.currentUser) return;
       $('profileUpiInput').value = state.currentUser.upiId || '';
@@ -2185,13 +2271,16 @@
       var qc = $('profileQrCameraInput');
       if (qc) qc.value = '';
 
+      var cropBtn = $('btnReopenQrCrop');
       if (state.currentUser.qrDataUrl) {
         $('profileQrThumb').src = state.currentUser.qrDataUrl;
         $('profileQrThumb').classList.remove('hidden');
         $('profileQrPrompt').classList.add('hidden');
+        if (cropBtn) cropBtn.classList.remove('hidden');
       } else {
         $('profileQrThumb').classList.add('hidden');
         $('profileQrPrompt').classList.remove('hidden');
+        if (cropBtn) cropBtn.classList.add('hidden');
       }
       $('profileModal').classList.remove('hidden');
     }
@@ -2206,15 +2295,170 @@
       var reader = new FileReader();
       reader.onload = function(evt) {
         var dataUrl = evt.target.result;
-        state.uploadedQrBase64 = dataUrl;
-        $('profileQrThumb').src = dataUrl;
-        $('profileQrThumb').classList.remove('hidden');
-        $('profileQrPrompt').classList.add('hidden');
-
-        // Auto-extract UPI ID from QR Code
-        scanAndExtractUpiFromImage(dataUrl);
+        openQrCropperModal(dataUrl);
       };
       reader.readAsDataURL(file);
+    }
+
+    function openQrCropperForCurrent() {
+      var curSrc = state.uploadedQrBase64 || (state.currentUser && state.currentUser.qrDataUrl);
+      if (curSrc) openQrCropperModal(curSrc);
+    }
+
+    function openQrCropperModal(dataUrl) {
+      qrCropState.rawDataUrl = dataUrl;
+      var img = new Image();
+      img.onload = function() {
+        qrCropState.img = img;
+        resetQrCropView();
+        $('qrCropModal').classList.remove('hidden');
+      };
+      img.src = dataUrl;
+    }
+
+    function closeQrCropModal() {
+      $('qrCropModal').classList.add('hidden');
+    }
+
+    function resetQrCropView() {
+      var img = qrCropState.img;
+      if (!img) return;
+      var vp = 260;
+      var fitScale = Math.min(vp / img.width, vp / img.height);
+      var coverScale = Math.max(vp / img.width, vp / img.height);
+      qrCropState.minZoom = Math.min(0.4, fitScale * 0.8);
+      qrCropState.zoom = Math.max(fitScale, coverScale * 0.95);
+      qrCropState.offsetX = 0;
+      qrCropState.offsetY = 0;
+      var slider = $('qrCropZoom');
+      if (slider) {
+        slider.min = String(qrCropState.minZoom);
+        slider.max = String(Math.max(4, qrCropState.zoom * 4));
+        slider.value = String(qrCropState.zoom);
+      }
+      drawQrCropCanvas();
+    }
+
+    function updateQrCropZoom(val) {
+      qrCropState.zoom = parseFloat(val) || 1;
+      drawQrCropCanvas();
+    }
+
+    function drawQrCropCanvas() {
+      var canvas = $('qrCropCanvas');
+      var img = qrCropState.img;
+      if (!canvas || !img) return;
+      var ctx = canvas.getContext('2d');
+      var vp = 260;
+      ctx.fillStyle = '#09090b';
+      ctx.fillRect(0, 0, vp, vp);
+
+      var drawW = img.width * qrCropState.zoom;
+      var drawH = img.height * qrCropState.zoom;
+      var x = (vp - drawW) / 2 + qrCropState.offsetX;
+      var y = (vp - drawH) / 2 + qrCropState.offsetY;
+      ctx.drawImage(img, x, y, drawW, drawH);
+
+      // Subtle corner guides for QR alignment
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.7)';
+      ctx.lineWidth = 2;
+      var pad = 18;
+      var clen = 22;
+      ctx.beginPath();
+      ctx.moveTo(pad, pad + clen); ctx.lineTo(pad, pad); ctx.lineTo(pad + clen, pad);
+      ctx.moveTo(vp - pad - clen, pad); ctx.lineTo(vp - pad, pad); ctx.lineTo(vp - pad, pad + clen);
+      ctx.moveTo(pad, vp - pad - clen); ctx.lineTo(pad, vp - pad); ctx.lineTo(pad + clen, vp - pad);
+      ctx.moveTo(vp - pad - clen, vp - pad); ctx.lineTo(vp - pad, vp - pad); ctx.lineTo(vp - pad, vp - pad - clen);
+      ctx.stroke();
+    }
+
+    (function setupQrCropPointerEvents() {
+      window.addEventListener('DOMContentLoaded', function() {
+        var vp = $('qrCropViewport');
+        if (!vp) return;
+        function startDrag(cx, cy) {
+          qrCropState.dragging = true;
+          qrCropState.lastX = cx;
+          qrCropState.lastY = cy;
+        }
+        function moveDrag(cx, cy) {
+          if (!qrCropState.dragging) return;
+          qrCropState.offsetX += (cx - qrCropState.lastX);
+          qrCropState.offsetY += (cy - qrCropState.lastY);
+          qrCropState.lastX = cx;
+          qrCropState.lastY = cy;
+          drawQrCropCanvas();
+        }
+        function endDrag() { qrCropState.dragging = false; }
+
+        vp.addEventListener('mousedown', function(e) { e.preventDefault(); startDrag(e.clientX, e.clientY); });
+        window.addEventListener('mousemove', function(e) { moveDrag(e.clientX, e.clientY); });
+        window.addEventListener('mouseup', endDrag);
+
+        vp.addEventListener('touchstart', function(e) {
+          if (e.touches.length === 1) {
+            e.preventDefault();
+            startDrag(e.touches[0].clientX, e.touches[0].clientY);
+          }
+        }, { passive: false });
+        vp.addEventListener('touchmove', function(e) {
+          if (e.touches.length === 1 && qrCropState.dragging) {
+            e.preventDefault();
+            moveDrag(e.touches[0].clientX, e.touches[0].clientY);
+          }
+        }, { passive: false });
+        vp.addEventListener('touchend', endDrag);
+
+        vp.addEventListener('wheel', function(e) {
+          e.preventDefault();
+          var factor = e.deltaY < 0 ? 1.08 : 0.92;
+          qrCropState.zoom = Math.max(qrCropState.minZoom, Math.min(8, qrCropState.zoom * factor));
+          var slider = $('qrCropZoom');
+          if (slider) slider.value = String(qrCropState.zoom);
+          drawQrCropCanvas();
+        }, { passive: false });
+      });
+    })();
+
+    function finalizeQrPreview(finalDataUrl) {
+      state.uploadedQrBase64 = finalDataUrl;
+      $('profileQrThumb').src = finalDataUrl;
+      $('profileQrThumb').classList.remove('hidden');
+      $('profileQrPrompt').classList.add('hidden');
+      var cropBtn = $('btnReopenQrCrop');
+      if (cropBtn) cropBtn.classList.remove('hidden');
+      scanAndExtractUpiFromImage(finalDataUrl);
+    }
+
+    function applyQrCrop() {
+      var img = qrCropState.img;
+      if (!img) return;
+      var outSize = 440;
+      var vp = 260;
+      var outCanvas = document.createElement('canvas');
+      outCanvas.width = outSize;
+      outCanvas.height = outSize;
+      var ctx = outCanvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, outSize, outSize);
+
+      var ratio = outSize / vp;
+      var drawW = img.width * qrCropState.zoom * ratio;
+      var drawH = img.height * qrCropState.zoom * ratio;
+      var x = (outSize - drawW) / 2 + qrCropState.offsetX * ratio;
+      var y = (outSize - drawH) / 2 + qrCropState.offsetY * ratio;
+      ctx.drawImage(img, x, y, drawW, drawH);
+
+      var croppedUrl = outCanvas.toDataURL('image/jpeg', 0.9);
+      closeQrCropModal();
+      finalizeQrPreview(croppedUrl);
+      toast('QR cropped! Click Save Settings to save.', 'success');
+    }
+
+    function useOriginalUncroppedQr() {
+      if (!qrCropState.rawDataUrl) return;
+      closeQrCropModal();
+      finalizeQrPreview(qrCropState.rawDataUrl);
     }
 
     function scanAndExtractUpiFromImage(dataUrl) {

@@ -169,6 +169,26 @@ function renderSettingsPage() {
     '</div>',
     '</div>',
 
+    // Fast Upstash Redis Thumbnail Cache
+    '<div class="settings-section">',
+    '<div class="sect-hd"><i class="fas fa-bolt" style="color:#ffd60a"></i><div><h3>Fast Upstash Redis Thumbnail Cache</h3><p>Store compact base64 photo & video thumbnails in Upstash Redis so folders load instantly without Google Drive lag.</p></div><span id="upstashStatusBadge" class="badge sm" style="background:rgba(255,255,255,0.08);color:var(--text3)">Checking…</span></div>',
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:.85rem;align-items:center">',
+    '<button class="btn-primary sm" id="btnBackfillAllThumbs" onclick="startBackfillAllThumbs()"><i class="fas fa-wand-magic-sparkles"></i> Generate & Cache All Missing Thumbnails</button>',
+    '<button class="btn-ghost sm" onclick="toggleUpstashCredsBox()"><i class="fas fa-key"></i> Configure Upstash Redis Creds</button>',
+    '</div>',
+    '<div id="backfillProgressBox" class="hidden" style="background:rgba(0,0,0,0.28);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:.85rem;font-size:.8rem">',
+    '<div style="display:flex;justify-content:space-between;margin-bottom:5px"><span id="backfillProgressText" style="color:var(--text1);font-weight:600">Starting…</span><span id="backfillProgressPct" style="color:#ffd60a;font-weight:700">0%</span></div>',
+    '<div style="height:6px;background:rgba(255,255,255,0.08);border-radius:4px;overflow:hidden"><div id="backfillProgressFill" style="height:100%;width:0%;background:linear-gradient(90deg,#ffd60a,#30d158);transition:width .25s"></div></div>',
+    '</div>',
+    '<div id="upstashCredsBox" class="hidden" style="background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:.6rem">',
+    '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-bottom:8px">',
+    '<input class="inp" id="upstashUrlInp" type="text" placeholder="Upstash REST URL (https://xxx.upstash.io)">',
+    '<input class="inp" id="upstashTokenInp" type="password" placeholder="Upstash REST Token">',
+    '</div>',
+    '<button class="btn-primary xs" onclick="adminSaveUpstashCreds()"><i class="fas fa-save"></i> Test & Save Redis Config</button>',
+    '</div>',
+    '</div>',
+
     // Database Maintenance & Backup
     '<div class="settings-section">',
     '<h3 class="sect-title"><i class="fas fa-database" style="color:var(--primary)"></i> Database Backup & Restore</h3>',
@@ -193,6 +213,7 @@ function renderSettingsPage() {
   loadAdminFolderVisibility();
   loadAdminLockedFolders();
   loadAdminDestroyedFolders();
+  loadAdminUpstashStatus();
 }
 
 async function loadAdminFolderVisibility() {
@@ -1088,178 +1109,363 @@ async function renderTripAdminPage() {
   loadFullTripAdminPanel();
 }
 
+window._adminTripDriveId = window._adminTripDriveId || null;
+window._adminTripDataCache = null;
+
+async function loadAdminUpstashStatus() {
+  var badge = document.getElementById('upstashStatusBadge');
+  if (!badge) return;
+  try {
+    var res = await apiAdminUpstashStatus();
+    if (res && res.ok) {
+      badge.style.background = 'rgba(48,209,88,0.18)';
+      badge.style.color = '#30d158';
+      badge.innerHTML = '<i class="fas fa-check-circle"></i> Connected (' + (res.dbsize || 0) + ' keys)';
+    } else {
+      badge.style.background = 'rgba(255,69,58,0.18)';
+      badge.style.color = '#ff453a';
+      badge.innerHTML = '<i class="fas fa-triangle-exclamation"></i> ' + (res && res.error ? 'Offline — Set Creds' : 'Unavailable');
+    }
+  } catch (e) {
+    badge.style.background = 'rgba(255,69,58,0.18)';
+    badge.style.color = '#ff453a';
+    badge.textContent = 'Check failed';
+  }
+}
+
+function toggleUpstashCredsBox() {
+  var box = document.getElementById('upstashCredsBox');
+  if (box) box.classList.toggle('hidden');
+}
+
+async function adminSaveUpstashCreds() {
+  var u = (document.getElementById('upstashUrlInp')?.value || '').trim();
+  var t = (document.getElementById('upstashTokenInp')?.value || '').trim();
+  if (!u || !t) return toast('Enter both Upstash REST URL and Token', 'warning');
+  toast('Testing Upstash Redis connection…', 'info');
+  try {
+    var res = await apiAdminUpstashSave(u, t);
+    if (res && res.ok) {
+      toast('Upstash Redis connected and saved!', 'success');
+      document.getElementById('upstashCredsBox').classList.add('hidden');
+      loadAdminUpstashStatus();
+    } else {
+      toast(res ? (res.error || 'Connection failed') : 'Connection failed', 'error');
+    }
+  } catch (e) {
+    toast('Error: ' + e.message, 'error');
+  }
+}
+
+async function startBackfillAllThumbs() {
+  var btn = document.getElementById('btnBackfillAllThumbs');
+  var box = document.getElementById('backfillProgressBox');
+  var txt = document.getElementById('backfillProgressText');
+  var pctEl = document.getElementById('backfillProgressPct');
+  var fill = document.getElementById('backfillProgressFill');
+  if (btn) btn.disabled = true;
+  if (box) box.classList.remove('hidden');
+
+  var folderIndex = 0;
+  var totalSaved = 0;
+  var totalSkipped = 0;
+  var done = false;
+
+  try {
+    while (!done) {
+      var res = await apiAdminBackfillThumbs(null, folderIndex, 20);
+      if (!res || res.error) {
+        if (res && res.upstashError) {
+          toast('Upstash Redis is not connected! Click "Configure Upstash Redis Creds" to enter working Upstash credentials.', 'error', 7000);
+          var cbox = document.getElementById('upstashCredsBox');
+          if (cbox) cbox.classList.remove('hidden');
+        } else {
+          toast('Backfill stopped: ' + (res ? res.error : 'Network error'), 'error');
+        }
+        break;
+      }
+      totalSaved += (res.savedCount || 0);
+      totalSkipped += (res.skippedCount || 0);
+      var totalBuckets = Math.max(1, res.totalBuckets || 1);
+      var curIdx = typeof res.nextFolderIndex === 'number' ? res.nextFolderIndex : (folderIndex + 1);
+      var pct = Math.min(100, Math.round((curIdx / totalBuckets) * 100));
+
+      if (txt) txt.textContent = 'Folder ' + Math.min(curIdx, totalBuckets) + '/' + totalBuckets + ' (' + (res.folderName || 'Root') + ') · Cached: ' + totalSaved + ' · Already had: ' + totalSkipped;
+      if (pctEl) pctEl.textContent = pct + '%';
+      if (fill) fill.style.width = pct + '%';
+
+      done = !!res.done;
+      folderIndex = curIdx;
+      await new Promise(function(r) { setTimeout(r, 150); });
+    }
+    if (done) {
+      toast('Thumbnail caching complete! Newly cached: ' + totalSaved, 'success', 6000);
+      loadAdminUpstashStatus();
+    }
+  } catch (e) {
+    toast('Backfill error: ' + e.message, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function loadFullTripAdminPanel() {
   var el = document.getElementById('tripAdminFullContainer');
   if (!el) return;
 
   try {
     var res = await apiFetch('trip/admin-users', { method: 'GET' });
-    if (!res || !res.users) {
+    if (!res || !res.drives) {
       el.innerHTML = '<div class="empty-small"><i class="fas fa-circle-exclamation" style="color:var(--danger)"></i><p>' + (res && res.error ? res.error : 'Failed to load trip data') + '</p></div>';
       return;
     }
 
-    var users = res.users || [];
-    var trips = res.trips || [];
-    var sum = res.summary || {};
-    var billsByUser = res.billsByUser || {};
-
-    // 1. Group Lifetime Financial Summary (4 Metric Cards)
-    var summaryHtml = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:1.6rem">' +
-      '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:14px;padding:16px;text-align:center">' +
-      '<div style="font-size:0.75rem;color:var(--text3);text-transform:uppercase;font-weight:700;letter-spacing:0.5px">Total Group Spend</div>' +
-      '<div style="font-size:1.6rem;font-weight:900;color:var(--text1);margin-top:4px">₹' + (sum.totalLifetimeExpenses || 0).toLocaleString() + '</div>' +
-      '<div style="font-size:0.72rem;color:var(--text3);margin-top:2px">Across all trip folders</div>' +
-      '</div>' +
-      '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:14px;padding:16px;text-align:center">' +
-      '<div style="font-size:0.75rem;color:var(--text3);text-transform:uppercase;font-weight:700;letter-spacing:0.5px">Total Settled</div>' +
-      '<div style="font-size:1.6rem;font-weight:900;color:#30d158;margin-top:4px">₹' + (sum.totalLifetimeSettled || 0).toLocaleString() + '</div>' +
-      '<div style="font-size:0.72rem;color:#30d158;margin-top:2px">Verified dues paid</div>' +
-      '</div>' +
-      '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:14px;padding:16px;text-align:center">' +
-      '<div style="font-size:0.75rem;color:var(--text3);text-transform:uppercase;font-weight:700;letter-spacing:0.5px">Remaining Due</div>' +
-      '<div style="font-size:1.6rem;font-weight:900;color:#ff9f0a;margin-top:4px">₹' + (sum.totalLifetimeDue || 0).toLocaleString() + '</div>' +
-      '<div style="font-size:0.72rem;color:#ff9f0a;margin-top:2px">Unsettled group balance</div>' +
-      '</div>' +
-      '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:14px;padding:16px;text-align:center">' +
-      '<div style="font-size:0.75rem;color:var(--text3);text-transform:uppercase;font-weight:700;letter-spacing:0.5px">Active Friends</div>' +
-      '<div style="font-size:1.6rem;font-weight:900;color:#64d2ff;margin-top:4px">' + users.length + ' Users</div>' +
-      '<div style="font-size:0.72rem;color:var(--text3);margin-top:2px">Group member accounts</div>' +
-      '</div>' +
-      '</div>';
-
-    // 2. Member Passwords & Lifetime Balance Table
-    var usersTable = '<div class="settings-section" style="margin-bottom:1.8rem">' +
-      '<div class="sect-hd"><i class="fas fa-user-lock" style="color:var(--primary)"></i><div><h3>Friend Account Credentials & Lifetime Balances</h3><p>Every member account password, UPI configuration, and lifetime net position</p></div></div>' +
-      '<div class="table-wrap" style="overflow-x:auto">' +
-      '<table class="data-table" style="width:100%">' +
-      '<thead><tr>' +
-      '<th>Friend Name</th>' +
-      '<th>Plain Password</th>' +
-      '<th>UPI / QR</th>' +
-      '<th style="text-align:right">Lifetime Paid</th>' +
-      '<th style="text-align:right">Lifetime Share</th>' +
-      '<th>Lifetime Balance</th>' +
-      '<th>Action</th>' +
-      '</tr></thead><tbody>' +
-      users.map(function(u) {
-        var statusPill = u.lifetimeStatus === 'gets'
-          ? '<span class="badge" style="background:rgba(48,209,88,0.18);color:#30d158;font-weight:700">+₹' + u.lifetimeNet.toLocaleString() + ' (Gets)</span>'
-          : u.lifetimeStatus === 'owes'
-          ? '<span class="badge" style="background:rgba(255,159,10,0.18);color:#ff9f0a;font-weight:700">-₹' + Math.abs(u.lifetimeNet).toLocaleString() + ' (Owes)</span>'
-          : '<span class="badge" style="background:rgba(255,255,255,0.08);color:var(--text3)">Settled ✅</span>';
-
-        var qrBadge = u.hasQr
-          ? '<span class="badge sm" style="background:rgba(48,209,88,0.15);color:#30d158" title="QR Code Uploaded"><i class="fas fa-qrcode"></i> QR Set</span>'
-          : '<span class="badge sm" style="background:rgba(255,255,255,0.06);color:var(--text3)">No QR</span>';
-
-        return '<tr>' +
-          '<td>' +
-          '<div style="display:flex;align-items:center;gap:8px">' +
-          '<div style="width:30px;height:30px;border-radius:50%;background:linear-gradient(135deg,#007aff,#5856d6);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:0.8rem">' + esc(u.name)[0] + '</div>' +
-          '<div><div style="font-weight:700;font-size:0.88rem;color:var(--text1)">' + esc(u.name) + '</div><div style="font-size:0.72rem;color:var(--text3)">@' + esc(u.username) + '</div></div>' +
-          '</div>' +
-          '</td>' +
-          '<td>' +
-          '<div style="display:inline-flex;align-items:center;gap:6px;background:rgba(0,0,0,0.35);padding:4px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08)">' +
-          '<span id="tripPassVal_' + u.id + '" style="font-family:monospace;font-size:0.84rem;letter-spacing:1px;color:#ffd60a">••••••••</span>' +
-          '<button class="icon-btn xs" onclick="toggleTripPlainPass(\'' + u.id + '\', \'' + esc(u.password).replace(/'/g, "\\'") + '\')" title="Show / Hide Plain Password"><i class="fas fa-eye" id="tripPassIco_' + u.id + '"></i></button>' +
-          '<button class="icon-btn xs" onclick="copyTripPass(\'' + esc(u.password).replace(/'/g, "\\'") + '\')" title="Copy Password"><i class="fas fa-copy"></i></button>' +
-          '</div>' +
-          '</td>' +
-          '<td>' +
-          '<div style="font-size:0.78rem">' + (u.upiId ? '<span style="font-family:monospace;color:var(--text2)">' + esc(u.upiId) + '</span> ' : '') + qrBadge + '</div>' +
-          '</td>' +
-          '<td style="text-align:right;font-weight:700;color:var(--text1)">₹' + u.lifetimePaid.toLocaleString() + ' <span style="font-size:0.7rem;color:var(--text3);font-weight:normal">(' + u.billsCreatedCount + ' bills)</span></td>' +
-          '<td style="text-align:right;font-weight:700;color:var(--text2)">₹' + u.lifetimeShare.toLocaleString() + '</td>' +
-          '<td>' + statusPill + '</td>' +
-          '<td>' +
-          '<button class="btn-ghost xs" onclick="adminQuickResetTripPass(\'' + esc(u.username) + '\', \'' + esc(u.name).replace(/'/g, "\\'") + '\')"><i class="fas fa-key"></i> Reset Pass</button>' +
-          '</td>' +
-          '</tr>';
-      }).join('') +
-      '</tbody></table></div></div>';
-
-    // 3. Member Bill Folders ("a folder that have everyone names and inside that all bill they uploaded by date")
-    var memberFoldersHtml = '<div class="settings-section" style="margin-bottom:1.8rem">' +
-      '<div class="sect-hd"><i class="fas fa-folder-open" style="color:#ffd60a"></i><div><h3>Friend Bill Archives (Uploaded Receipts)</h3><p>Browse folders for each friend to inspect all bills they uploaded, sorted by date with receipt images</p></div></div>' +
-      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">' +
-      users.map(function(u) {
-        var uBills = billsByUser[u.username.toLowerCase()] || [];
-        var totalPaid = uBills.reduce(function(acc, b) { return acc + (b.amount || 0); }, 0);
-        var drawerId = 'userBillDrawer_' + u.id;
-        var arrowId = 'userBillArrow_' + u.id;
-
-        var billsRows = uBills.length === 0
-          ? '<div style="padding:16px;text-align:center;color:var(--text3);font-size:0.8rem">No bills uploaded by ' + esc(u.name) + ' yet.</div>'
-          : '<div style="max-height:380px;overflow-y:auto;padding:6px">' +
-            uBills.map(function(b) {
-              var dateStr = b.createdAt ? new Date(b.createdAt).toLocaleDateString() : 'Recent';
-              var receiptUrl = b.receiptImage || b.proofPhoto;
-              if (receiptUrl) {
-                window._adminTripReceiptMap[b.id] = receiptUrl;
-              }
-              var proofBtn = receiptUrl
-                ? '<button onclick="viewAdminReceipt(\'' + esc(b.id) + '\', \'' + esc(b.title).replace(/'/g, "\\'") + '\')" class="btn-ghost xs" style="color:#00e5ff;border:1px solid rgba(0,229,255,0.3);border-radius:20px;padding:3px 10px;text-decoration:none;display:inline-flex;align-items:center;gap:5px;cursor:pointer" title="Open receipt in new tab"><i class="fas fa-arrow-up-right-from-square"></i> Open Receipt</button>'
-                : '<span style="font-size:0.72rem;color:var(--text3);font-style:italic">No receipt attached</span>';
-
-              return '<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 12px;margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
-                '<div>' +
-                '<div style="font-weight:700;font-size:0.86rem;color:var(--text1)">' + esc(b.title) + '</div>' +
-                '<div style="font-size:0.72rem;color:var(--text3);margin-top:2px"><i class="fas fa-calendar-day"></i> ' + dateStr + ' · <span style="color:#e0834a">🏖️ ' + esc(b.tripName) + '</span></div>' +
-                '</div>' +
-                '<div style="display:flex;align-items:center;gap:10px">' +
-                '<div style="text-align:right"><div style="font-size:0.95rem;font-weight:800;color:#ffd60a">₹' + (b.amount || 0).toLocaleString() + '</div><div style="font-size:0.7rem;color:var(--text3)">' + (b.splitMembers ? b.splitMembers.length : 7) + ' members</div></div>' +
-                proofBtn +
-                '<button class="icon-btn xs danger" onclick="adminDeleteTripBill(\'' + b.folderId + '\', \'' + b.id + '\')" title="Delete this bill"><i class="fas fa-trash-alt"></i></button>' +
-                '</div>' +
-                '</div>';
-            }).join('') +
-            '</div>';
-
-        return '<div style="background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:14px;overflow:hidden">' +
-          '<div style="padding:14px;display:flex;align-items:center;justify-content:space-between;cursor:pointer;background:rgba(255,255,255,0.02)" onclick="toggleFriendBillDrawer(\'' + drawerId + '\', \'' + arrowId + '\')">' +
-          '<div style="display:flex;align-items:center;gap:10px">' +
-          '<div style="width:36px;height:36px;border-radius:10px;background:rgba(255,214,10,0.12);border:1px solid rgba(255,214,10,0.25);color:#ffd60a;display:flex;align-items:center;justify-content:center;font-size:1.1rem"><i class="fas fa-folder"></i></div>' +
-          '<div>' +
-          '<div style="font-weight:800;font-size:0.9rem;color:var(--text1)">' + esc(u.name) + '\'s Bills</div>' +
-          '<div style="font-size:0.74rem;color:var(--text3)">' + uBills.length + ' bill(s) · Paid ₹' + totalPaid.toLocaleString() + '</div>' +
-          '</div>' +
-          '</div>' +
-          '<div style="display:flex;align-items:center;gap:8px">' +
-          '<span class="badge sm" style="background:rgba(255,255,255,0.06);color:var(--text2)">' + uBills.length + ' Bills</span>' +
-          '<i class="fas fa-chevron-down" id="' + arrowId + '" style="font-size:0.8rem;color:var(--text3);transition:transform 0.2s"></i>' +
-          '</div>' +
-          '</div>' +
-          '<div id="' + drawerId + '" style="display:none;border-top:1px solid var(--border);background:rgba(0,0,0,0.2)">' +
-          billsRows +
-          '</div>' +
-          '</div>';
-      }).join('') +
-      '</div></div>';
-
-    // 4. Connected Trips Section
-    var tripsHtml = '';
-    if (trips.length > 0) {
-      tripsHtml = '<div class="settings-section">' +
-        '<div class="sect-hd"><i class="fas fa-map-location-dot" style="color:#e0834a"></i><div><h3>Active Trip Expense Folders (' + trips.length + ')</h3><p>Manage and open connected trips in TripSplit</p></div></div>' +
-        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">' +
-        trips.map(function(t) {
-          return '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:12px;padding:14px;display:flex;flex-direction:column;justify-content:space-between;gap:10px">' +
-            '<div><div style="font-weight:800;font-size:0.95rem;color:var(--text1)">🏖️ ' + esc(t.name) + '</div>' +
-            '<div style="font-size:0.76rem;color:var(--text3);margin-top:3px">' + t.billsCount + ' bills · Total: <b style="color:var(--text1)">₹' + t.totalExpenses.toLocaleString() + '</b></div>' +
-            '<div style="font-size:0.76rem;color:var(--text3)">Settled: <b style="color:#30d158">₹' + t.totalSettled.toLocaleString() + '</b> · Due: <b style="color:#ff9f0a">₹' + t.remainingDue.toLocaleString() + '</b></div></div>' +
-            '<div style="display:flex;gap:6px">' +
-            '<a href="/trip?folder=' + encodeURIComponent(t.folderId) + '" target="_blank" class="btn-primary xs" style="background:#007aff;border:none;flex:1;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:6px"><i class="fas fa-arrow-up-right-from-square"></i> Open in TripSplit</a>' +
-            '</div></div>';
-        }).join('') +
-        '</div></div>';
+    window._adminTripDataCache = res;
+    if (!window._adminTripDriveId || !res.byDrive[window._adminTripDriveId]) {
+      window._adminTripDriveId = res.selectedDriveId || (res.drives[0] ? res.drives[0].id : null);
     }
-
-    el.innerHTML = summaryHtml + usersTable + memberFoldersHtml + tripsHtml;
+    renderTripAdminDriveView(window._adminTripDriveId);
   } catch(e) {
     el.innerHTML = '<div class="empty-small"><i class="fas fa-triangle-exclamation" style="color:var(--danger)"></i><p>Error: ' + e.message + '</p></div>';
   }
+}
+
+function selectAdminTripDrive(driveId) {
+  window._adminTripDriveId = driveId;
+  renderTripAdminDriveView(driveId);
+}
+
+function renderTripAdminDriveView(driveId) {
+  var el = document.getElementById('tripAdminFullContainer');
+  var res = window._adminTripDataCache;
+  if (!el || !res) return;
+
+  var drives = res.drives || [];
+  var report = (res.byDrive && res.byDrive[driveId]) || res;
+  var users = report.users || [];
+  var deletedUsers = report.deletedUsers || [];
+  var trips = report.trips || [];
+  var receipts = report.receipts || [];
+  var sum = report.summary || {};
+  var billsByUser = report.billsByUser || {};
+  var activeDrv = drives.find(function(d){ return d.id === driveId; }) || { id: driveId, name: 'Drive' };
+
+  // 0. Drive Switcher Tabs (Every Drive Separate!)
+  var driveTabsHtml = '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:1.25rem;padding:8px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:14px">' +
+    drives.map(function(d) {
+      var isAct = d.id === driveId;
+      var ds = d.summary || {};
+      return '<button onclick="selectAdminTripDrive(\'' + d.id + '\')" class="' + (isAct ? 'btn-primary sm' : 'btn-ghost sm') + '" style="display:flex;align-items:center;gap:8px;border-radius:10px">' +
+        '<i class="fas fa-hard-drive"></i>' +
+        '<span style="font-weight:700">' + esc(d.name) + '</span>' +
+        '<span class="badge sm" style="background:' + (isAct ? 'rgba(0,0,0,0.25)' : 'rgba(255,255,255,0.08)') + ';color:#fff;font-size:0.7rem">' + (ds.usersCount || 0) + ' friends · ' + (ds.tripsCount || 0) + ' trips</span>' +
+      '</button>';
+    }).join('') +
+  '</div>';
+
+  // 1. Drive Summary Metrics
+  var summaryHtml = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:1.6rem">' +
+    '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:14px;padding:16px;text-align:center">' +
+    '<div style="font-size:0.75rem;color:var(--text3);text-transform:uppercase;font-weight:700;letter-spacing:0.5px">Drive Group Spend</div>' +
+    '<div style="font-size:1.55rem;font-weight:900;color:var(--text1);margin-top:4px">₹' + (sum.totalLifetimeExpenses || 0).toLocaleString() + '</div>' +
+    '<div style="font-size:0.72rem;color:var(--text3);margin-top:2px">In ' + esc(activeDrv.name) + '</div>' +
+    '</div>' +
+    '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:14px;padding:16px;text-align:center">' +
+    '<div style="font-size:0.75rem;color:var(--text3);text-transform:uppercase;font-weight:700;letter-spacing:0.5px">Total Settled</div>' +
+    '<div style="font-size:1.55rem;font-weight:900;color:#30d158;margin-top:4px">₹' + (sum.totalLifetimeSettled || 0).toLocaleString() + '</div>' +
+    '<div style="font-size:0.72rem;color:#30d158;margin-top:2px">Verified dues paid</div>' +
+    '</div>' +
+    '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:14px;padding:16px;text-align:center">' +
+    '<div style="font-size:0.75rem;color:var(--text3);text-transform:uppercase;font-weight:700;letter-spacing:0.5px">Remaining Due</div>' +
+    '<div style="font-size:1.55rem;font-weight:900;color:#ff9f0a;margin-top:4px">₹' + (sum.totalLifetimeDue || 0).toLocaleString() + '</div>' +
+    '<div style="font-size:0.72rem;color:#ff9f0a;margin-top:2px">Unsettled balance</div>' +
+    '</div>' +
+    '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:14px;padding:16px;text-align:center">' +
+    '<div style="font-size:0.75rem;color:var(--text3);text-transform:uppercase;font-weight:700;letter-spacing:0.5px">Drive Friends / Trips</div>' +
+    '<div style="font-size:1.55rem;font-weight:900;color:#64d2ff;margin-top:4px">' + users.length + ' / ' + trips.length + '</div>' +
+    '<div style="font-size:0.72rem;color:var(--text3);margin-top:2px">' + (sum.driveFoldersCount || 0) + ' explorer folders · ' + receipts.length + ' receipt photos</div>' +
+    '</div>' +
+    '</div>';
+
+  // 2. Member Passwords, Username Edit, & Delete Actions Table
+  var usersTable = '<div class="settings-section" style="margin-bottom:1.8rem">' +
+    '<div class="sect-hd" style="justify-content:space-between;flex-wrap:wrap;gap:10px">' +
+      '<div style="display:flex;align-items:center;gap:10px"><i class="fas fa-user-lock" style="color:var(--primary)"></i><div><h3>' + esc(activeDrv.name) + ' — Friend Accounts (' + users.length + ')</h3><p>Edit username/password, view plain credentials, or delete user (moves bills to Deleted Archive)</p></div></div>' +
+      '<button class="btn-primary sm" onclick="adminAddDriveTripUser(\'' + driveId + '\', \'' + esc(activeDrv.name).replace(/'/g, "\\'") + '\')"><i class="fas fa-user-plus"></i> + Add Friend to Drive</button>' +
+    '</div>' +
+    (users.length === 0
+      ? '<div class="empty-small" style="padding:1.8rem"><i class="fas fa-users-slash" style="color:var(--text3)"></i><p>0 friends registered in ' + esc(activeDrv.name) + ' yet.</p></div>'
+      : '<div class="table-wrap" style="overflow-x:auto">' +
+        '<table class="data-table" style="width:100%">' +
+        '<thead><tr>' +
+        '<th>Friend Name & Username</th>' +
+        '<th>Plain Password</th>' +
+        '<th>UPI / QR</th>' +
+        '<th style="text-align:right">Lifetime Paid</th>' +
+        '<th style="text-align:right">Lifetime Share</th>' +
+        '<th>Lifetime Balance</th>' +
+        '<th>Actions</th>' +
+        '</tr></thead><tbody>' +
+        users.map(function(u) {
+          var statusPill = u.lifetimeStatus === 'gets'
+            ? '<span class="badge" style="background:rgba(48,209,88,0.18);color:#30d158;font-weight:700">+₹' + u.lifetimeNet.toLocaleString() + ' (Gets)</span>'
+            : u.lifetimeStatus === 'owes'
+            ? '<span class="badge" style="background:rgba(255,159,10,0.18);color:#ff9f0a;font-weight:700">-₹' + Math.abs(u.lifetimeNet).toLocaleString() + ' (Owes)</span>'
+            : '<span class="badge" style="background:rgba(255,255,255,0.08);color:var(--text3)">Settled ✅</span>';
+
+          var qrBadge = u.hasQr
+            ? '<span class="badge sm" style="background:rgba(48,209,88,0.15);color:#30d158" title="QR Code Uploaded"><i class="fas fa-qrcode"></i> QR Set</span>'
+            : '<span class="badge sm" style="background:rgba(255,255,255,0.06);color:var(--text3)">No QR</span>';
+
+          return '<tr>' +
+            '<td>' +
+            '<div style="display:flex;align-items:center;gap:8px">' +
+            '<div style="width:30px;height:30px;border-radius:50%;background:linear-gradient(135deg,#007aff,#5856d6);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:0.8rem">' + esc(u.name)[0] + '</div>' +
+            '<div><div style="font-weight:700;font-size:0.88rem;color:var(--text1)">' + esc(u.name) + '</div><div style="font-size:0.72rem;color:var(--text3)">@' + esc(u.username) + '</div></div>' +
+            '</div>' +
+            '</td>' +
+            '<td>' +
+            '<div style="display:inline-flex;align-items:center;gap:6px;background:rgba(0,0,0,0.35);padding:4px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08)">' +
+            '<span id="tripPassVal_' + u.id + '" style="font-family:monospace;font-size:0.84rem;letter-spacing:1px;color:#ffd60a">••••••••</span>' +
+            '<button class="icon-btn xs" onclick="toggleTripPlainPass(\'' + u.id + '\', \'' + esc(u.password).replace(/'/g, "\\'") + '\')" title="Show / Hide Plain Password"><i class="fas fa-eye" id="tripPassIco_' + u.id + '"></i></button>' +
+            '<button class="icon-btn xs" onclick="copyTripPass(\'' + esc(u.password).replace(/'/g, "\\'") + '\')" title="Copy Password"><i class="fas fa-copy"></i></button>' +
+            '</div>' +
+            '</td>' +
+            '<td><div style="font-size:0.78rem">' + (u.upiId ? '<span style="font-family:monospace;color:var(--text2)">' + esc(u.upiId) + '</span> ' : '') + qrBadge + '</div></td>' +
+            '<td style="text-align:right;font-weight:700;color:var(--text1)">₹' + u.lifetimePaid.toLocaleString() + ' <span style="font-size:0.7rem;color:var(--text3);font-weight:normal">(' + u.billsCreatedCount + ' bills)</span></td>' +
+            '<td style="text-align:right;font-weight:700;color:var(--text2)">₹' + u.lifetimeShare.toLocaleString() + '</td>' +
+            '<td>' + statusPill + '</td>' +
+            '<td>' +
+              '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+                '<button class="btn-ghost xs" onclick="adminOpenEditTripUserModal(\'' + u.id + '\', \'' + driveId + '\')" title="Edit Name, Username & Password"><i class="fas fa-user-pen"></i> Edit</button>' +
+                '<button class="btn-ghost xs" onclick="adminQuickResetTripPass(\'' + esc(u.username) + '\', \'' + esc(u.name).replace(/'/g, "\\'") + '\', \'' + driveId + '\')" title="Quick Reset Password"><i class="fas fa-key"></i> Pass</button>' +
+                '<button class="icon-btn xs danger" onclick="adminDeleteTripUser(\'' + u.id + '\', \'' + esc(u.username) + '\', \'' + esc(u.name).replace(/'/g, "\\'") + '\', \'' + driveId + '\')" title="Delete User (archives bills for Admin)"><i class="fas fa-trash-alt"></i></button>' +
+              '</div>' +
+            '</td>' +
+            '</tr>';
+        }).join('') +
+        '</tbody></table></div>') +
+    '</div>';
+
+  // 3. Friend Bill Archives (per drive)
+  var memberFoldersHtml = '<div class="settings-section" style="margin-bottom:1.8rem">' +
+    '<div class="sect-hd"><i class="fas fa-folder-open" style="color:#ffd60a"></i><div><h3>Friend Bill Archives (Uploaded Receipts)</h3><p>Browse folders for each friend in ' + esc(activeDrv.name) + ' to inspect their bills and receipt images</p></div></div>' +
+    (users.length === 0
+      ? '<div class="empty-small" style="padding:1.2rem"><p>No friend bill folders in this drive yet.</p></div>'
+      : '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">' +
+        users.map(function(u) {
+          var uBills = billsByUser[u.username.toLowerCase()] || [];
+          var totalPaid = uBills.reduce(function(acc, b) { return acc + (b.amount || 0); }, 0);
+          var drawerId = 'userBillDrawer_' + u.id;
+          var arrowId = 'userBillArrow_' + u.id;
+
+          var billsRows = uBills.length === 0
+            ? '<div style="padding:16px;text-align:center;color:var(--text3);font-size:0.8rem">No bills uploaded by ' + esc(u.name) + ' yet.</div>'
+            : '<div style="max-height:380px;overflow-y:auto;padding:6px">' +
+              uBills.map(function(b) {
+                var dateStr = b.date ? new Date(b.date).toLocaleDateString() : 'Recent';
+                var receiptUrl = b.receiptImage || b.proofPhoto;
+                if (receiptUrl) window._adminTripReceiptMap[b.id] = receiptUrl;
+                var proofBtn = receiptUrl
+                  ? '<button onclick="viewAdminReceipt(\'' + esc(b.id) + '\', \'' + esc(b.title).replace(/'/g, "\\'") + '\')" class="btn-ghost xs" style="color:#00e5ff;border:1px solid rgba(0,229,255,0.3);border-radius:20px;padding:3px 10px;display:inline-flex;align-items:center;gap:5px;cursor:pointer"><i class="fas fa-image"></i> Receipt</button>'
+                  : '<span style="font-size:0.72rem;color:var(--text3);font-style:italic">No receipt</span>';
+
+                return '<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:10px 12px;margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+                  '<div>' +
+                  '<div style="font-weight:700;font-size:0.86rem;color:var(--text1)">' + esc(b.title) + '</div>' +
+                  '<div style="font-size:0.72rem;color:var(--text3);margin-top:2px"><i class="fas fa-calendar-day"></i> ' + dateStr + ' · <span style="color:#e0834a">🏖️ ' + esc(b.tripName) + '</span></div>' +
+                  '</div>' +
+                  '<div style="display:flex;align-items:center;gap:10px">' +
+                  '<div style="text-align:right"><div style="font-size:0.95rem;font-weight:800;color:#ffd60a">₹' + (b.amount || 0).toLocaleString() + '</div><div style="font-size:0.7rem;color:var(--text3)">' + (b.splitMembers ? b.splitMembers.length : 0) + ' members</div></div>' +
+                  proofBtn +
+                  '<button class="icon-btn xs danger" onclick="adminDeleteTripBill(\'' + b.folderId + '\', \'' + b.id + '\')" title="Delete this bill"><i class="fas fa-trash-alt"></i></button>' +
+                  '</div>' +
+                  '</div>';
+              }).join('') +
+              '</div>';
+
+          return '<div style="background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:14px;overflow:hidden">' +
+            '<div style="padding:14px;display:flex;align-items:center;justify-content:space-between;cursor:pointer;background:rgba(255,255,255,0.02)" onclick="toggleFriendBillDrawer(\'' + drawerId + '\', \'' + arrowId + '\')">' +
+            '<div style="display:flex;align-items:center;gap:10px">' +
+            '<div style="width:36px;height:36px;border-radius:10px;background:rgba(255,214,10,0.12);border:1px solid rgba(255,214,10,0.25);color:#ffd60a;display:flex;align-items:center;justify-content:center;font-size:1.1rem"><i class="fas fa-folder"></i></div>' +
+            '<div><div style="font-weight:800;font-size:0.9rem;color:var(--text1)">' + esc(u.name) + '\'s Bills</div><div style="font-size:0.74rem;color:var(--text3)">' + uBills.length + ' bill(s) · Paid ₹' + totalPaid.toLocaleString() + '</div></div>' +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:8px"><span class="badge sm" style="background:rgba(255,255,255,0.06);color:var(--text2)">' + uBills.length + ' Bills</span><i class="fas fa-chevron-down" id="' + arrowId + '" style="font-size:0.8rem;color:var(--text3);transition:transform 0.2s"></i></div>' +
+            '</div>' +
+            '<div id="' + drawerId + '" style="display:none;border-top:1px solid var(--border);background:rgba(0,0,0,0.2)">' + billsRows + '</div>' +
+            '</div>';
+        }).join('') + '</div>') +
+    '</div>';
+
+  // 4. Connected Trips Section (Drive-Scoped)
+  var tripsHtml = '<div class="settings-section" style="margin-bottom:1.8rem">' +
+    '<div class="sect-hd"><i class="fas fa-map-location-dot" style="color:#e0834a"></i><div><h3>Active Trip Expense Folders (' + trips.length + ')</h3><p>Active trip folders inside ' + esc(activeDrv.name) + '</p></div></div>' +
+    (trips.length === 0
+      ? '<div class="empty-small" style="padding:1.2rem"><p>No active trip expense folders in ' + esc(activeDrv.name) + ' yet.</p></div>'
+      : '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">' +
+        trips.map(function(t) {
+          return '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:12px;padding:14px;display:flex;flex-direction:column;justify-content:space-between;gap:10px">' +
+            '<div><div style="font-weight:800;font-size:0.95rem;color:var(--text1)">🏖️ ' + esc(t.name) + '</div>' +
+            '<div style="font-size:0.76rem;color:var(--text3);margin-top:3px">' + t.billsCount + ' bills · ' + (t.membersCount || 0) + ' members · Total: <b style="color:var(--text1)">₹' + t.totalExpenses.toLocaleString() + '</b></div>' +
+            '<div style="font-size:0.76rem;color:var(--text3)">Settled: <b style="color:#30d158">₹' + t.totalSettled.toLocaleString() + '</b> · Due: <b style="color:#ff9f0a">₹' + t.remainingDue.toLocaleString() + '</b></div></div>' +
+            '<div style="display:flex;gap:6px">' +
+            '<a href="/trip?folder=' + encodeURIComponent(t.folderId) + '&drive=' + encodeURIComponent(driveId) + '" target="_blank" class="btn-primary xs" style="background:#007aff;border:none;flex:1;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:6px"><i class="fas fa-arrow-up-right-from-square"></i> Open in TripSplit</a>' +
+            '</div></div>';
+        }).join('') +
+        '</div>') +
+    '</div>';
+
+  // 5. Uploaded Bill Photos Gallery (per drive)
+  var receiptsHtml = '';
+  if (receipts.length > 0) {
+    receiptsHtml = '<div class="settings-section" style="margin-bottom:1.8rem">' +
+      '<div class="sect-hd"><i class="fas fa-images" style="color:#00e5ff"></i><div><h3>Uploaded Bill Receipt Photos (' + receipts.length + ')</h3><p>All receipt photos uploaded inside ' + esc(activeDrv.name) + '</p></div></div>' +
+      '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px">' +
+      receipts.map(function(r) {
+        window._adminTripReceiptMap['rcpt_' + r.id] = r.receiptImage;
+        return '<div onclick="viewAdminReceipt(\'rcpt_' + esc(r.id) + '\', \'' + esc(r.title).replace(/'/g, "\\'") + '\')" style="cursor:pointer;background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:12px;overflow:hidden">' +
+          '<div style="height:110px;background:#09090b;display:flex;align-items:center;justify-content:center;overflow:hidden"><img src="' + r.receiptImage + '" style="width:100%;height:100%;object-fit:cover" alt="Receipt"></div>' +
+          '<div style="padding:8px">' +
+            '<div style="font-weight:700;font-size:0.78rem;color:var(--text1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(r.title) + '</div>' +
+            '<div style="font-size:0.7rem;color:#ffd60a;font-weight:700">₹' + (r.amount || 0).toLocaleString() + ' · <span style="color:var(--text3)">' + esc(r.paidByName) + '</span></div>' +
+          '</div>' +
+        '</div>';
+      }).join('') +
+      '</div></div>';
+  }
+
+  // 6. Deleted Users & Archived Bills Panel (Admin Only!)
+  var deletedHtml = '<div class="settings-section" style="border:1px solid rgba(255,69,58,0.28);background:rgba(255,69,58,0.03)">' +
+    '<div class="sect-hd"><i class="fas fa-user-clock" style="color:#ff453a"></i><div><h3>Deleted Users & Archived Bill Images (Admin Only) (' + deletedUsers.length + ')</h3><p>If any user is deleted by mistake, their uploaded bills and receipt images stay archived safely here for Admin review.</p></div></div>' +
+    (deletedUsers.length === 0
+      ? '<div class="empty-small" style="padding:1.2rem"><p>No deleted users in ' + esc(activeDrv.name) + '.</p></div>'
+      : '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px">' +
+        deletedUsers.map(function(du) {
+          var aBills = du.archivedBills || [];
+          var delDate = du.deletedAt ? new Date(du.deletedAt).toLocaleString() : '';
+          return '<div style="background:rgba(0,0,0,0.28);border:1px solid rgba(255,69,58,0.25);border-radius:12px;padding:14px;space-y:8px">' +
+            '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:8px">' +
+              '<div>' +
+                '<div style="font-weight:800;font-size:0.92rem;color:#fff">' + esc(du.name) + ' <span style="color:#ff453a;font-size:0.72rem">(@' + esc(du.username) + ' · Deleted)</span></div>' +
+                '<div style="font-size:0.72rem;color:var(--text3)">Deleted: ' + delDate + ' · ' + aBills.length + ' archived bill(s)</div>' +
+              '</div>' +
+              '<button class="icon-btn xs danger" onclick="adminPurgeDeletedUser(\'' + du.id + '\', \'' + esc(du.name).replace(/'/g, "\\'") + '\')" title="Permanently purge from archive"><i class="fas fa-trash"></i></button>' +
+            '</div>' +
+            (aBills.length === 0
+              ? '<div style="font-size:0.76rem;color:var(--text3)">No bills were uploaded by this user.</div>'
+              : aBills.map(function(ab) {
+                  var rUrl = ab.receiptImage || ab.proofPhoto;
+                  if (rUrl) window._adminTripReceiptMap['arch_' + ab.id] = rUrl;
+                  return '<div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);border-radius:8px;padding:8px 10px;margin-top:6px;display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+                    '<div><div style="font-size:0.8rem;font-weight:700;color:var(--text1)">' + esc(ab.title) + ' (₹' + (ab.amount || 0).toLocaleString() + ')</div><div style="font-size:0.7rem;color:var(--text3)">🏖️ ' + esc(ab.tripName) + '</div></div>' +
+                    (rUrl ? '<button onclick="viewAdminReceipt(\'arch_' + esc(ab.id) + '\', \'' + esc(ab.title).replace(/'/g, "\\'") + '\')" class="btn-ghost xs" style="color:#00e5ff;border:1px solid rgba(0,229,255,0.3);border-radius:16px;padding:2px 8px"><i class="fas fa-image"></i> Receipt</button>' : '<span style="font-size:0.7rem;color:var(--text3)">No photo</span>') +
+                  '</div>';
+                }).join('')) +
+          '</div>';
+        }).join('') + '</div>') +
+    '</div>';
+
+  el.innerHTML = driveTabsHtml + summaryHtml + usersTable + memberFoldersHtml + tripsHtml + receiptsHtml + deletedHtml;
 }
 
 function toggleFriendBillDrawer(drawerId, arrowId) {
@@ -1361,7 +1567,120 @@ function copyTripPass(pass) {
   }
 }
 
-async function adminQuickResetTripPass(username, name) {
+async function adminAddDriveTripUser(driveId, driveName) {
+  var name = prompt('Enter Friend Display Name for ' + driveName + ':');
+  if (!name || !name.trim()) return;
+  var username = prompt('Enter Username (lowercase, no spaces):', name.trim().toLowerCase().replace(/[^a-z0-9_]/g, ''));
+  if (!username || !username.trim()) return;
+  var pass = prompt('Enter Password for ' + name.trim() + ':', username.trim().toUpperCase());
+  if (!pass || pass.trim().length < 3) return toast('Password must be at least 3 chars', 'warning');
+
+  try {
+    var res = await apiFetch('trip/admin-users', {
+      method: 'POST',
+      body: JSON.stringify({ name: name.trim(), username: username.trim(), password: pass.trim(), driveId: driveId })
+    });
+    if (res && res.ok) {
+      toast(name.trim() + ' added to ' + driveName + '!', 'success');
+      loadFullTripAdminPanel();
+    } else {
+      toast(res ? (res.error || 'Failed') : 'Error', 'error');
+    }
+  } catch(e) {
+    toast('Error: ' + e.message, 'error');
+  }
+}
+
+function adminOpenEditTripUserModal(userId, driveId) {
+  var res = window._adminTripDataCache;
+  var report = (res && res.byDrive && res.byDrive[driveId]) || res;
+  var u = report && (report.users || []).find(function(x){ return x.id === userId; });
+  if (!u) return;
+
+  var existing = document.getElementById('adminEditTripUserModal');
+  if (existing) existing.remove();
+  var modal = document.createElement('div');
+  modal.id = 'adminEditTripUserModal';
+  modal.className = 'modal-backdrop';
+  modal.style.zIndex = '9999';
+  modal.innerHTML = '<div class="modal" style="max-width:420px;background:#18181b;border:1px solid rgba(255,255,255,0.12);padding:1.3rem;border-radius:16px">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem">' +
+      '<h3 style="font-size:1rem;font-weight:800;color:#fff;margin:0"><i class="fas fa-user-pen" style="color:var(--primary);margin-right:6px"></i> Edit Trip Friend</h3>' +
+      '<button class="icon-btn xs" onclick="document.getElementById(\'adminEditTripUserModal\').remove()"><i class="fas fa-times"></i></button>' +
+    '</div>' +
+    '<div style="display:flex;flex-direction:column;gap:10px">' +
+      '<div><label style="font-size:0.72rem;color:var(--text3);font-weight:700">Display Name</label><input class="inp" id="editTripUserName" value="' + esc(u.name) + '"></div>' +
+      '<div><label style="font-size:0.72rem;color:var(--text3);font-weight:700">Username (Login ID)</label><input class="inp" id="editTripUserUsername" value="' + esc(u.username) + '"></div>' +
+      '<div><label style="font-size:0.72rem;color:var(--text3);font-weight:700">Password (min 3 chars)</label><input class="inp" id="editTripUserPass" value="' + esc(u.password) + '"></div>' +
+      '<div><label style="font-size:0.72rem;color:var(--text3);font-weight:700">UPI ID</label><input class="inp" id="editTripUserUpi" value="' + esc(u.upiId || '') + '"></div>' +
+      '<button class="btn-primary" style="margin-top:6px" onclick="submitAdminEditTripUser(\'' + u.id + '\', \'' + esc(u.username) + '\', \'' + driveId + '\')"><i class="fas fa-save"></i> Save Changes</button>' +
+    '</div>' +
+  '</div>';
+  document.body.appendChild(modal);
+}
+
+async function submitAdminEditTripUser(userId, oldUsername, driveId) {
+  var name = (document.getElementById('editTripUserName')?.value || '').trim();
+  var username = (document.getElementById('editTripUserUsername')?.value || '').trim();
+  var password = (document.getElementById('editTripUserPass')?.value || '').trim();
+  var upiId = (document.getElementById('editTripUserUpi')?.value || '').trim();
+  if (!name || !username) return toast('Name and username are required', 'warning');
+
+  try {
+    var res = await apiFetch('trip/admin-edit-user', {
+      method: 'POST',
+      body: JSON.stringify({ userId: userId, oldUsername: oldUsername, name: name, username: username, password: password, upiId: upiId, driveId: driveId })
+    });
+    if (res && res.ok) {
+      var m = document.getElementById('adminEditTripUserModal');
+      if (m) m.remove();
+      toast('User updated!', 'success');
+      loadFullTripAdminPanel();
+    } else {
+      toast(res ? (res.error || 'Failed to update') : 'Error', 'error');
+    }
+  } catch(e) {
+    toast('Error: ' + e.message, 'error');
+  }
+}
+
+async function adminDeleteTripUser(userId, username, name, driveId) {
+  if (!confirm('Delete ' + name + ' (@' + username + ') from active users?\n\nTheir uploaded bills & receipt photos will be safely moved to the "Deleted Users & Archived Bills" panel (Admin only).')) return;
+  try {
+    var res = await apiFetch('trip/admin-delete-user', {
+      method: 'POST',
+      body: JSON.stringify({ userId: userId, username: username, driveId: driveId })
+    });
+    if (res && res.ok) {
+      toast(name + ' deleted (archived ' + (res.archivedBillsCount || 0) + ' bills)', 'success');
+      loadFullTripAdminPanel();
+    } else {
+      toast(res ? (res.error || 'Delete failed') : 'Error', 'error');
+    }
+  } catch(e) {
+    toast('Error: ' + e.message, 'error');
+  }
+}
+
+async function adminPurgeDeletedUser(userId, name) {
+  if (!confirm('Permanently delete ' + name + ' and all their archived bill images forever? This cannot be undone!')) return;
+  try {
+    var res = await apiFetch('trip/admin-purge-deleted-user', {
+      method: 'POST',
+      body: JSON.stringify({ userId: userId })
+    });
+    if (res && res.ok) {
+      toast('Permanently removed ' + name + ' from archive', 'info');
+      loadFullTripAdminPanel();
+    } else {
+      toast(res ? (res.error || 'Failed') : 'Error', 'error');
+    }
+  } catch(e) {
+    toast('Error: ' + e.message, 'error');
+  }
+}
+
+async function adminQuickResetTripPass(username, name, driveId) {
   var newPass = prompt('Enter new password for ' + name + ' (@' + username + '):');
   if (!newPass || !newPass.trim()) return;
   if (newPass.trim().length < 3) return toast('Password must be at least 3 characters', 'warning');
@@ -1373,7 +1692,8 @@ async function adminQuickResetTripPass(username, name) {
       body: JSON.stringify({
         name: name,
         username: username,
-        password: newPass.trim()
+        password: newPass.trim(),
+        driveId: driveId || window._adminTripDriveId || 'mv3txae19acz2'
       })
     });
     if (res && res.ok) {
