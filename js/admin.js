@@ -171,7 +171,7 @@ function renderSettingsPage() {
 
     // Fast Upstash Redis Thumbnail Cache
     '<div class="settings-section">',
-    '<div class="sect-hd"><i class="fas fa-bolt" style="color:#ffd60a"></i><div><h3>Fast Upstash Redis Thumbnail Cache</h3><p>Store compact base64 photo & video thumbnails in Upstash Redis so folders load instantly without Google Drive lag.</p></div><span id="upstashStatusBadge" class="badge sm" style="background:rgba(255,255,255,0.08);color:var(--text3)">Checking…</span></div>',
+    '<div class="sect-hd"><i class="fas fa-bolt" style="color:#ffd60a"></i><div><h3>Fast Cloudflare KV + Redis Thumbnail Cache</h3><p>Stores packed folder base64 photo & video thumbnails in Cloudflare KV (1 GB Free · ~250k thumbs · ~3ms reads) + optional Upstash mirror.</p></div><span id="upstashStatusBadge" class="badge sm" style="background:rgba(255,255,255,0.08);color:var(--text3)">Checking…</span></div>',
     '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:.85rem;align-items:center">',
     '<button class="btn-primary sm" id="btnBackfillAllThumbs" onclick="startBackfillAllThumbs()"><i class="fas fa-wand-magic-sparkles"></i> Generate & Cache All Missing Thumbnails</button>',
     '<button class="btn-ghost sm" onclick="toggleUpstashCredsBox()"><i class="fas fa-key"></i> Configure Upstash Redis Creds</button>',
@@ -1120,7 +1120,8 @@ async function loadAdminUpstashStatus() {
     if (res && res.ok) {
       badge.style.background = 'rgba(48,209,88,0.18)';
       badge.style.color = '#30d158';
-      badge.innerHTML = '<i class="fas fa-check-circle"></i> Connected (' + (res.dbsize || 0) + ' keys)';
+      var lbl = (res.kvActive ? 'KV Active (' + (res.kvPackCount || 0) + ' folders)' : '') + (res.upstashOk ? (res.kvActive ? ' + Upstash' : 'Upstash (' + (res.dbsize || 0) + ' keys)') : '');
+      badge.innerHTML = '<i class="fas fa-check-circle"></i> ' + (lbl || 'Connected');
     } else {
       badge.style.background = 'rgba(255,69,58,0.18)';
       badge.style.color = '#ff453a';

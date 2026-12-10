@@ -1254,16 +1254,18 @@ async function hDL(req,env,gId){
     headers:respHeaders
   });
 }
-// ─── Upstash Redis Packed Thumbnail Cache Helpers ─────────────────────────────
+// ─── Packed Folder Thumbnail Cache (Cloudflare KV Primary + Optional Upstash) ──
+const _memFolderPackCache = new Map();
+
 function getThumbCreds(env, db) {
-  const url = (db && db.upstashUrl) || env.UPSTASH_URL || UPS_URL;
-  const tok = (db && db.upstashToken) || env.UPSTASH_TOKEN || UPS_TOK;
+  const url = (db && db.upstashUrl) || '';
+  const tok = (db && db.upstashToken) || '';
   return { url, tok };
 }
 
 async function upsCmd(env, db, cmdArr) {
   const { url, tok } = getThumbCreds(env, db);
-  if (!url || !tok) return { error: 'No Upstash credentials configured' };
+  if (!url || !tok) return { error: 'No custom Upstash configured' };
   try {
     const r = await fetch(url, {
       method: 'POST',
@@ -1278,6 +1280,38 @@ async function upsCmd(env, db, cmdArr) {
 
 function getThumbFolderKey(driveId, folderId) {
   return folderId ? `td:th:${folderId}` : `td:th:root_${driveId || 'default'}`;
+}
+
+async function readFolderThumbPack(env, db, thKey) {
+  if (_memFolderPackCache.has(thKey)) {
+    return _memFolderPackCache.get(thKey);
+  }
+  const kv = getKV(env);
+  if (kv) {
+    try {
+      const pack = await kv.get(thKey, 'json');
+      if (pack && typeof pack === 'object') {
+        if (_memFolderPackCache.size > 20) {
+          _memFolderPackCache.delete(_memFolderPackCache.keys().next().value);
+        }
+        _memFolderPackCache.set(thKey, pack);
+        return pack;
+      }
+    } catch (e) {}
+  }
+  const { url, tok } = getThumbCreds(env, db);
+  if (url && tok) {
+    const res = await upsCmd(env, db, ['HGETALL', thKey]);
+    if (res && Array.isArray(res.result) && res.result.length) {
+      const pack = {};
+      for (let i = 0; i + 1 < res.result.length; i += 2) {
+        pack[res.result[i]] = res.result[i + 1];
+      }
+      _memFolderPackCache.set(thKey, pack);
+      return pack;
+    }
+  }
+  return {};
 }
 
 function abToDataUrl(buf, ct) {
@@ -1302,7 +1336,9 @@ function dataUrlToBytes(dataUrl) {
 }
 
 function saveThumbToUpstashBg(env, db, driveId, folderId, gId, buf, ct) {
-  if (!buf || buf.byteLength > 28000) return; // keep Redis light (~4-28 KB max per thumb)
+  // Optional Upstash mirror only when custom Upstash is configured; never burn KV writes per single view!
+  const { url, tok } = getThumbCreds(env, db);
+  if (!url || !tok || !buf || buf.byteLength > 28000) return;
   const dataUrl = abToDataUrl(buf, ct);
   const thKey = getThumbFolderKey(driveId, folderId);
   const p = upsCmd(env, db, ['HSET', thKey, gId, dataUrl]).catch(() => {});
@@ -1317,13 +1353,35 @@ async function batchSaveThumbsToUpstash(env, db, items) {
     if (typeof it.dataUrl !== 'string' || !it.dataUrl.startsWith('data:image/') || it.dataUrl.length > 45000) continue;
     const thKey = getThumbFolderKey(it.driveId, it.folderId || null);
     if (!groups.has(thKey)) groups.set(thKey, []);
-    groups.get(thKey).push(it.googleFileId, it.dataUrl);
+    groups.get(thKey).push({ gId: it.googleFileId, dataUrl: it.dataUrl });
   }
+
   let saved = 0;
-  for (const [thKey, kvPairs] of groups.entries()) {
-    if (kvPairs.length >= 2) {
+  const kv = getKV(env);
+  const { url, tok } = getThumbCreds(env, db);
+
+  for (const [thKey, entries] of groups.entries()) {
+    if (!entries.length) continue;
+    // 1. Packed Write to Cloudflare KV (1 GB Free, 1 KV write per folder batch!)
+    if (kv) {
+      try {
+        const existing = await readFolderThumbPack(env, db, thKey);
+        const merged = { ...(existing || {}) };
+        for (const e of entries) merged[e.gId] = e.dataUrl;
+        const jsonStr = JSON.stringify(merged);
+        if (jsonStr.length < 22 * 1024 * 1024) {
+          await kv.put(thKey, jsonStr);
+          _memFolderPackCache.set(thKey, merged);
+          saved += entries.length;
+        }
+      } catch (e) {}
+    }
+    // 2. Optional Upstash Redis mirror if configured
+    if (url && tok) {
+      const kvPairs = [];
+      entries.forEach(e => kvPairs.push(e.gId, e.dataUrl));
       const res = await upsCmd(env, db, ['HSET', thKey, ...kvPairs]);
-      if (!res.error) saved += kvPairs.length / 2;
+      if (!kv && !res.error) saved += entries.length;
     }
   }
   return saved;
@@ -1360,13 +1418,7 @@ async function hGetThumbPack(req, env) {
   }
 
   const thKey = getThumbFolderKey(effectiveDriveId, folderId);
-  const res = await upsCmd(env, db, ['HGETALL', thKey]);
-  const thumbs = {};
-  if (res && Array.isArray(res.result)) {
-    for (let i = 0; i + 1 < res.result.length; i += 2) {
-      thumbs[res.result[i]] = res.result[i + 1];
-    }
-  }
+  const thumbs = await readFolderThumbPack(env, db, thKey);
   return new Response(JSON.stringify({ ok: true, thumbs, count: Object.keys(thumbs).length }), {
     status: 200,
     headers: { ...COR, 'Content-Type': 'application/json', 'Cache-Control': 'private, max-age=60' }
@@ -1390,16 +1442,25 @@ async function hAdminUpstashConfig(req, env) {
   if (!await vSes(req, env, 'admin')) return J({ error: 'Admin only' }, 401);
   const db = await uGet(env, 'td:db');
   if (!db) return J({ error: 'DB error' }, 500);
+  const kv = getKV(env);
   if (req.method === 'GET') {
+    let kvPackCount = 0;
+    if (kv) {
+      try {
+        const listed = await kv.list({ prefix: 'td:th:', limit: 500 });
+        kvPackCount = (listed && listed.keys) ? listed.keys.length : 0;
+      } catch (e) {}
+    }
     const creds = getThumbCreds(env, db);
-    const ping = await upsCmd(env, db, ['PING']);
-    const dbsize = ping.error ? null : await upsCmd(env, db, ['DBSIZE']);
+    const ping = creds.url ? await upsCmd(env, db, ['PING']) : { error: 'Not set' };
+    const dbsize = (!ping.error && creds.url) ? await upsCmd(env, db, ['DBSIZE']) : null;
     return J({
-      ok: !ping.error,
+      ok: !!kv || !ping.error,
+      kvActive: !!kv,
+      kvPackCount,
+      upstashOk: !ping.error,
       ping: ping.result || null,
-      error: ping.error || null,
       dbsize: dbsize && dbsize.result !== undefined ? dbsize.result : null,
-      configuredUrl: creds.url ? creds.url.replace(/^(https?:\/\/[^/]+).*$/, '$1') : null,
       hasCustomUrl: !!(db.upstashUrl && db.upstashToken)
     });
   }
@@ -1419,16 +1480,16 @@ async function hAdminBackfillThumbs(req, env) {
   if (!await vSes(req, env, 'admin')) return J({ error: 'Admin only' }, 401);
   const db = await uGet(env, 'td:db');
   if (!db) return J({ error: 'DB error' }, 500);
+  const kv = getKV(env);
+  const creds = getThumbCreds(env, db);
+  if (!kv && (!creds.url || !creds.tok)) {
+    return J({ error: 'Neither Cloudflare KV nor Upstash Redis is configured.', upstashError: true }, 503);
+  }
+
   const body = await req.json().catch(() => ({}));
   const driveFilter = body.driveId || null;
   const folderCursor = parseInt(body.folderIndex || 0, 10) || 0;
   const chunkLimit = Math.min(24, Math.max(5, parseInt(body.limit || 20, 10) || 20));
-
-  // Verify Upstash first
-  const ping = await upsCmd(env, db, ['PING']);
-  if (ping.error) {
-    return J({ error: 'Upstash Redis unavailable: ' + ping.error, upstashError: true }, 503);
-  }
 
   // Build list of (driveId, folderId, googleFolderId) buckets that contain image/video files
   const bucketsMap = new Map();
@@ -1466,8 +1527,8 @@ async function hAdminBackfillThumbs(req, env) {
   }
 
   const thKey = getThumbFolderKey(bucket.driveId, bucket.folderId);
-  const existingKeysRes = await upsCmd(env, db, ['HKEYS', thKey]);
-  const existingSet = new Set(Array.isArray(existingKeysRes.result) ? existingKeysRes.result : []);
+  const existingPack = await readFolderThumbPack(env, db, thKey);
+  const existingSet = new Set(Object.keys(existingPack || {}));
   const missingFiles = bucket.files.filter(f => !existingSet.has(f.googleFileId));
 
   if (!missingFiles.length) {
@@ -1507,7 +1568,7 @@ async function hAdminBackfillThumbs(req, env) {
   }
 
   const slice = missingFiles.slice(0, chunkLimit);
-  const toSave = [];
+  const thumbItems = [];
   let failedCount = 0;
 
   // Fetch up to `slice.length` (max 24) compact =s220 thumbnails safely within subrequest limit!
@@ -1515,7 +1576,6 @@ async function hAdminBackfillThumbs(req, env) {
     try {
       let tLink = linkMap.get(f.googleFileId);
       if (!tLink) {
-        // Fallback single-file metadata fetch only if parent folder list didn't include it
         const mr = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.googleFileId)}?fields=thumbnailLink&supportsAllDrives=true`, {
           headers: { Authorization: `Bearer ${at}` }
         }).catch(() => ({ ok: false }));
@@ -1538,7 +1598,7 @@ async function hAdminBackfillThumbs(req, env) {
       const buf = await tResp.arrayBuffer();
       if (buf && buf.byteLength > 0 && buf.byteLength <= 32000) {
         const ct = tResp.headers.get('Content-Type') || 'image/jpeg';
-        toSave.push(f.googleFileId, abToDataUrl(buf, ct));
+        thumbItems.push({ driveId: bucket.driveId, folderId: bucket.folderId, googleFileId: f.googleFileId, dataUrl: abToDataUrl(buf, ct) });
       } else {
         failedCount++;
       }
@@ -1548,9 +1608,8 @@ async function hAdminBackfillThumbs(req, env) {
   }));
 
   let savedCount = 0;
-  if (toSave.length >= 2) {
-    const hsetRes = await upsCmd(env, db, ['HSET', thKey, ...toSave]);
-    if (!hsetRes.error) savedCount = toSave.length / 2;
+  if (thumbItems.length > 0) {
+    savedCount = await batchSaveThumbsToUpstash(env, db, thumbItems);
   }
 
   const remainingInFolder = Math.max(0, missingFiles.length - slice.length);
@@ -1637,12 +1696,13 @@ async function hThumb(req,env,gId){
     return new Response('Drive is locked by password',{status:403,headers:COR});
   }
 
-  // 3. Upstash Redis Packed Thumbnail Cache hit (~15ms, 0 Google Drive API calls!)
+  // 3. Packed Folder Thumbnail Cache hit (Cloudflare KV ~3ms / 0 Google Drive API calls!)
   try {
     const thKey = getThumbFolderKey(drv.id, fileObj ? fileObj.folderId : null);
-    const uRes = await upsCmd(env, db, ['HGET', thKey, gId]);
-    if (uRes && typeof uRes.result === 'string' && uRes.result.startsWith('data:')) {
-      const decoded = dataUrlToBytes(uRes.result);
+    const pack = await readFolderThumbPack(env, db, thKey);
+    const cachedDataUrl = pack && pack[gId];
+    if (typeof cachedDataUrl === 'string' && cachedDataUrl.startsWith('data:')) {
+      const decoded = dataUrlToBytes(cachedDataUrl);
       if (decoded && decoded.buf) {
         if (_memThumbCache.size > 400) {
           const first = _memThumbCache.keys().next().value;
@@ -4747,8 +4807,9 @@ function resolveTripDriveId(db, folderId, explicitDriveId) {
 
 function applyTripCleanSlateAndDriveMigration(db, force = false) {
   if (!db) return false;
-  if (!force && db._tripCleanSlateV2) return false;
+  if (!force && db._tripCleanSlateV3) return false;
 
+  db._tripCleanSlateV3 = true;
   db._tripCleanSlateV2 = true;
   if (!Array.isArray(db.tripUsers)) db.tripUsers = [];
   if (!Array.isArray(db.deletedTripUsers)) db.deletedTripUsers = [];
@@ -4763,8 +4824,8 @@ function applyTripCleanSlateAndDriveMigration(db, force = false) {
     if (!u.driveId) u.driveId = DEFAULT_TRIP_DRIVE_ID;
   });
 
-  // 3. Remove fake/old test trips ('general', 'trip_test123', 'mvb97x9ssopls' Kenjalgad), keeping only Manali ('mxhw5b7bt7pj6')
-  const staleTripIds = ['general', 'trip_test123', 'mvb97x9ssopls'];
+  // 3. Remove fake/old test trips ('general', 'trip_test123', Kenjalgad), keeping only Manali ('mxhw5b7bt7pj6')
+  const staleTripIds = ['general', 'trip_test123', 'mvb97x9ssopls', 'mv3txforwpu2v'];
   staleTripIds.forEach(tid => {
     if (db.tripData[tid]) delete db.tripData[tid];
   });
