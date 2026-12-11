@@ -5305,6 +5305,9 @@ async function hTripAPI(req, env, subpath, method) {
     const balances = {};
     membersSummary.forEach(m => balances[m.username] = m.netBalance);
 
+    const directRemainingDue = suggestions.reduce((sum, s) => sum + (s.amount || 0), 0);
+    const mutualRemainingDue = mutualSuggestions.reduce((sum, s) => sum + (s.amount || 0), 0);
+
     return J({
       folderId,
       driveId,
@@ -5315,7 +5318,8 @@ async function hTripAPI(req, env, subpath, method) {
       allRegisteredUsers: driveUsers.map(u => ({ id: u.id, name: u.name, username: u.username, upiId: u.upiId || '' })),
       totalExpenses: Math.round(totalExpenses),
       totalSettled: Math.round(totalSettled),
-      remainingDue: Math.max(0, Math.round(totalExpenses - totalSettled)),
+      remainingDue: directRemainingDue,
+      mutualRemainingDue,
       bills: trip.bills || [],
       settlements: trip.settlements || [],
       concessions: trip.concessions || [],
@@ -5657,6 +5661,7 @@ async function hTripAPI(req, env, subpath, method) {
       const receipts = [];
       let totalLifetimeExpenses = 0;
       let totalLifetimeSettled = 0;
+      let totalLifetimeDue = 0;
 
       Object.keys(db.tripData || {}).forEach(folderId => {
         const trip = db.tripData[folderId];
@@ -5668,6 +5673,12 @@ async function hTripAPI(req, env, subpath, method) {
         const tripTitle = trip.tripName || (folderObj ? folderObj.name : 'Trip ' + folderId);
         let tripTotal = 0;
         let tripSettled = 0;
+        const tPairwise = {};
+        const addDebt = (fromU, toU, val) => {
+          if (!fromU || !toU || fromU === toU) return;
+          if (!tPairwise[fromU]) tPairwise[fromU] = {};
+          tPairwise[fromU][toU] = (tPairwise[fromU][toU] || 0) + val;
+        };
 
         (trip.bills || []).forEach(b => {
           const amt = parseFloat(b.amount) || 0;
@@ -5681,6 +5692,7 @@ async function hTripAPI(req, env, subpath, method) {
           const perHead = amt / (splits.length || 1);
           splits.forEach(memberUn => {
             if (lifetimeStats[memberUn]) lifetimeStats[memberUn].lifetimeShare += perHead;
+            if (memberUn !== payerUn) addDebt(memberUn, payerUn, perHead);
           });
 
           if (!billsByUser[payerUn]) billsByUser[payerUn] = [];
@@ -5717,6 +5729,7 @@ async function hTripAPI(req, env, subpath, method) {
             tripSettled += amt;
             const fromUn = (s.fromUser || '').toLowerCase();
             const toUn = (s.toUser || '').toLowerCase();
+            addDebt(fromUn, toUn, -amt);
             if (lifetimeStats[fromUn]) lifetimeStats[fromUn].lifetimeSettledDelta += amt;
             if (lifetimeStats[toUn]) lifetimeStats[toUn].lifetimeSettledDelta -= amt;
           }
@@ -5726,12 +5739,22 @@ async function hTripAPI(req, env, subpath, method) {
           const amt = parseFloat(c.amount) || 0;
           const forUn = (c.forUser || '').toLowerCase();
           const byUn = (c.byUser || '').toLowerCase();
+          addDebt(forUn, byUn, -amt);
           if (lifetimeStats[forUn]) lifetimeStats[forUn].lifetimeSettledDelta += amt;
           if (lifetimeStats[byUn]) lifetimeStats[byUn].lifetimeSettledDelta -= amt;
         });
 
+        let tripRemainingDue = 0;
+        Object.keys(tPairwise).forEach(fromU => {
+          Object.keys(tPairwise[fromU]).forEach(toU => {
+            const dVal = Math.round(tPairwise[fromU][toU] || 0);
+            if (dVal >= 1) tripRemainingDue += dVal;
+          });
+        });
+
         totalLifetimeExpenses += tripTotal;
         totalLifetimeSettled += tripSettled;
+        totalLifetimeDue += tripRemainingDue;
 
         tripFoldersList.push({
           folderId,
@@ -5740,7 +5763,7 @@ async function hTripAPI(req, env, subpath, method) {
           membersCount: Array.isArray(trip.members) ? trip.members.length : 0,
           totalExpenses: Math.round(tripTotal),
           totalSettled: Math.round(tripSettled),
-          remainingDue: Math.max(0, Math.round(tripTotal - tripSettled)),
+          remainingDue: tripRemainingDue,
           billsCount: (trip.bills || []).length
         });
       });
@@ -5804,7 +5827,7 @@ async function hTripAPI(req, env, subpath, method) {
         summary: {
           totalLifetimeExpenses: Math.round(totalLifetimeExpenses),
           totalLifetimeSettled: Math.round(totalLifetimeSettled),
-          totalLifetimeDue: Math.max(0, Math.round(totalLifetimeExpenses - totalLifetimeSettled)),
+          totalLifetimeDue: Math.round(totalLifetimeDue),
           usersCount: usersWithStats.length,
           deletedUsersCount: dDeletedUsers.length,
           tripsCount: tripFoldersList.length,
