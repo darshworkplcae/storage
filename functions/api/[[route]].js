@@ -1265,6 +1265,8 @@ function getThumbCreds(env, db) {
   return { url, tok };
 }
 
+const _memLinkMapCache = new Map();
+
 async function upsCmd(env, db, cmdArr) {
   const { url, tok } = getThumbCreds(env, db);
   if (!url || !tok) return { error: 'No custom Upstash configured' };
@@ -1272,7 +1274,8 @@ async function upsCmd(env, db, cmdArr) {
     const r = await fetch(url, {
       method: 'POST',
       headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(cmdArr)
+      body: JSON.stringify(cmdArr),
+      signal: AbortSignal.timeout(2500)
     });
     return await r.json().catch(() => ({ error: 'Invalid Upstash JSON' }));
   } catch (e) {
@@ -1430,9 +1433,14 @@ async function batchSaveThumbsToUpstash(env, db, items) {
     if (url && tok) {
       const kvPairs = [];
       entries.forEach(e => kvPairs.push(e.gId, e.dataUrl));
-      const res = await upsCmd(env, db, ['HSET', thKey, ...kvPairs]);
-      if (!kv && !res.error) saved += entries.length;
-      else if (!kv && res.error) _lastThumbWriteErr = res.error;
+      if (kv) {
+        const mp = upsCmd(env, db, ['HSET', thKey, ...kvPairs]).catch(() => {});
+        try { if (_globalCtx && typeof _globalCtx.waitUntil === 'function') _globalCtx.waitUntil(mp); } catch(e) {}
+      } else {
+        const res = await upsCmd(env, db, ['HSET', thKey, ...kvPairs]);
+        if (!res.error) saved += entries.length;
+        else _lastThumbWriteErr = res.error;
+      }
     }
   }
   return saved;
@@ -1543,7 +1551,7 @@ async function hAdminBackfillThumbs(req, env) {
   const folderFilter = hasFolderFilter ? (body.folderId === 'root' || body.folderId === null ? null : body.folderId) : undefined;
   const folderCursor = parseInt(body.folderIndex || 0, 10) || 0;
   const fileOffset = parseInt(body.fileOffset || 0, 10) || 0;
-  const chunkLimit = Math.min(36, Math.max(5, parseInt(body.limit || 35, 10) || 35));
+  const chunkLimit = Math.min(18, Math.max(4, parseInt(body.limit || 18, 10) || 18));
   const MEDIA_EXT_RE = /\.(jpe?g|jpe|jfif|png|webp|gif|bmp|heic|heif|avif|svg|ico|tiff?|raw|dng|cr2|nef|arw|orf|sr2|mp4|m4v|mov|mkv|avi|webm|wmv|flv|3gp|3g2|mpe?g|ts|mts|m2ts|vob|ogv|rmvb|divx|asf|f4v)$/i;
 
   // Build list of (driveId, folderId, googleFolderId) buckets that contain image/video files (all extensions)
@@ -1585,9 +1593,21 @@ async function hAdminBackfillThumbs(req, env) {
   const thKey = getThumbFolderKey(bucket.driveId, bucket.folderId);
   const existingPack = await readFolderThumbPack(env, db, thKey);
   const existingSet = new Set(Object.keys(existingPack || {}));
-  const missingFiles = bucket.files.filter(f => !existingSet.has(f.googleFileId));
 
-  if (!missingFiles.length || fileOffset >= missingFiles.length) {
+  // Fixed-array cursor over bucket.files so already-cached files are skipped cleanly without index drift!
+  let cursor = Math.max(0, fileOffset);
+  const slice = [];
+  let alreadyCachedInStep = 0;
+  while (cursor < bucket.files.length && slice.length < chunkLimit) {
+    const candidate = bucket.files[cursor++];
+    if (existingSet.has(candidate.googleFileId)) {
+      alreadyCachedInStep++;
+    } else {
+      slice.push(candidate);
+    }
+  }
+
+  if (!slice.length) {
     return J({
       ok: true,
       done: folderCursor + 1 >= buckets.length,
@@ -1596,7 +1616,8 @@ async function hAdminBackfillThumbs(req, env) {
       totalBuckets: buckets.length,
       folderName: bucket.folderName,
       savedCount: 0,
-      skippedCount: fileOffset === 0 ? existingSet.size : 0,
+      failedCount: 0,
+      skippedCount: alreadyCachedInStep,
       remainingInFolder: 0
     });
   }
@@ -1608,27 +1629,35 @@ async function hAdminBackfillThumbs(req, env) {
     return J({ ok: true, done: folderCursor + 1 >= buckets.length, nextFolderIndex: folderCursor + 1, nextFileOffset: 0, totalBuckets: buckets.length, folderName: bucket.folderName, savedCount: 0, error: 'Token error for drive ' + drv.name });
   }
 
-  // Fetch thumbnailLinks in 1-2 Google Drive list calls for the whole folder (never N per-file metadata calls!)
-  const linkMap = new Map();
-  if (bucket.googleFolderId) {
-    let pt = '';
-    for (let page = 0; page < 3; page++) {
-      const q = encodeURIComponent(`'${bucket.googleFolderId}' in parents and trashed = false`);
-      const u = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,thumbnailLink,mimeType)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true${pt ? `&pageToken=${pt}` : ''}`;
-      const r = await fetch(u, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(8000) }).catch(() => ({ ok: false }));
-      if (!r.ok) break;
-      const d = await r.json().catch(() => ({}));
-      if (d.files) d.files.forEach(gf => { if (gf.thumbnailLink) linkMap.set(gf.id, gf.thumbnailLink); });
-      pt = d.nextPageToken || '';
-      if (!pt) break;
+  // Reuse cached thumbnailLink map for 90s inside large folders to save Google API calls & subrequests
+  let linkMap = null;
+  const lmKey = bucket.googleFolderId || '';
+  const lmCached = lmKey ? _memLinkMapCache.get(lmKey) : null;
+  if (lmCached && (Date.now() - lmCached.ts) < 90000) {
+    linkMap = lmCached.map;
+  } else {
+    linkMap = new Map();
+    if (bucket.googleFolderId) {
+      let pt = '';
+      for (let page = 0; page < 4; page++) {
+        const q = encodeURIComponent(`'${bucket.googleFolderId}' in parents and trashed = false`);
+        const u = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,thumbnailLink,mimeType)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true${pt ? `&pageToken=${pt}` : ''}`;
+        const r = await fetch(u, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(8000) }).catch(() => ({ ok: false }));
+        if (!r.ok) break;
+        const d = await r.json().catch(() => ({}));
+        if (d.files) d.files.forEach(gf => { if (gf.thumbnailLink) linkMap.set(gf.id, gf.thumbnailLink); });
+        pt = d.nextPageToken || '';
+        if (!pt) break;
+      }
+      if (_memLinkMapCache.size > 15) _memLinkMapCache.delete(_memLinkMapCache.keys().next().value);
+      _memLinkMapCache.set(lmKey, { ts: Date.now(), map: linkMap });
     }
   }
 
-  const slice = missingFiles.slice(fileOffset, fileOffset + chunkLimit);
   const thumbItems = [];
   let failedCount = 0;
 
-  // Fetch up to 35 compact =s200 thumbnails in parallel with 4s timeout per request (well under 50-subrequest limit!)
+  // Try unauthenticated Google CDN first (1 subrequest!), fallback with Bearer token only on 401/403 (max 18*2 + 5 < 50!)
   await Promise.all(slice.map(async (f) => {
     try {
       const tLink = linkMap.get(f.googleFileId);
@@ -1637,8 +1666,10 @@ async function hAdminBackfillThumbs(req, env) {
         return;
       }
       const compactUrl = tLink.replace(/=s\d+.*$/, '=s200');
-      let tResp = await fetch(compactUrl, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false }));
-      if (!tResp.ok) tResp = await fetch(compactUrl, { signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false }));
+      let tResp = await fetch(compactUrl, { signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false, status: 0 }));
+      if (!tResp.ok && (tResp.status === 401 || tResp.status === 403 || tResp.status === 0)) {
+        tResp = await fetch(compactUrl, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false }));
+      }
       if (!tResp.ok) {
         failedCount++;
         return;
@@ -1666,19 +1697,18 @@ async function hAdminBackfillThumbs(req, env) {
     }
   }
 
-  const nextOffset = fileOffset + slice.length;
-  const finishedFolder = nextOffset >= missingFiles.length;
+  const finishedFolder = cursor >= bucket.files.length;
   return J({
     ok: true,
     done: finishedFolder && (folderCursor + 1 >= buckets.length),
     nextFolderIndex: finishedFolder ? folderCursor + 1 : folderCursor,
-    nextFileOffset: finishedFolder ? 0 : nextOffset,
+    nextFileOffset: finishedFolder ? 0 : cursor,
     totalBuckets: buckets.length,
     folderName: bucket.folderName,
     savedCount,
     failedCount,
-    skippedCount: fileOffset === 0 ? existingSet.size : 0,
-    remainingInFolder: finishedFolder ? 0 : (missingFiles.length - nextOffset)
+    skippedCount: alreadyCachedInStep,
+    remainingInFolder: finishedFolder ? 0 : (bucket.files.length - cursor)
   });
 }
 

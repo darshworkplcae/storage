@@ -1164,14 +1164,13 @@ async function adminSaveUpstashCreds() {
 
 async function adminCacheCurrentFolderThumbs(driveId, folderId) {
   var btn = document.getElementById('adminCacheFolderBtn');
-  var cntEl = document.getElementById('adminKvCountText');
   if (btn) { btn.disabled = true; btn.textContent = 'Caching…'; }
   var fileOffset = 0;
   var totalSaved = 0;
   var done = false;
   try {
     while (!done) {
-      var res = await apiAdminBackfillThumbs(driveId, 0, fileOffset, 35, folderId || 'root');
+      var res = await apiAdminBackfillThumbs(driveId, 0, fileOffset, 18, folderId || 'root');
       if (!res || res.error) {
         toast((res && res.error) || 'Failed to cache folder thumbs', 'error');
         break;
@@ -1203,8 +1202,9 @@ async function startBackfillAllThumbs(driveFilter, silent) {
   var txt = document.getElementById('backfillProgressText');
   var pctEl = document.getElementById('backfillProgressPct');
   var fill = document.getElementById('backfillProgressFill');
-  if (btn) btn.disabled = true;
+  if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Caching Thumbnails…'; }
   if (box) box.classList.remove('hidden');
+  if (txt) txt.style.color = '';
 
   var folderIndex = 0;
   var fileOffset = 0;
@@ -1212,22 +1212,37 @@ async function startBackfillAllThumbs(driveFilter, silent) {
   var totalSkipped = 0;
   var totalFailed = 0;
   var done = false;
+  var chunkLimit = 18;
+  var retries = 0;
 
   try {
     while (!done) {
-      var res = await apiAdminBackfillThumbs(driveFilter || null, folderIndex, fileOffset, 35);
+      var res = await apiAdminBackfillThumbs(driveFilter || null, folderIndex, fileOffset, chunkLimit);
       if (!res || res.error) {
-        if (res && res.kvError) {
-          toast('Cloudflare KV write failed: ' + (res.error || 'KV limit or error'), 'error', 7000);
-        } else if (res && res.upstashError) {
-          toast('Upstash Redis is not connected! Click "Configure Upstash Redis Creds" to enter working Upstash credentials.', 'error', 7000);
-          var cbox = document.getElementById('upstashCredsBox');
-          if (cbox && !silent) cbox.classList.remove('hidden');
-        } else if (!silent) {
-          toast('Backfill stopped: ' + (res ? res.error : 'Network error'), 'error');
+        if (res && (res.kvError || res.upstashError)) {
+          var fatalMsg = res.kvError ? ('Cloudflare KV limit/error: ' + res.error) : 'No KV/Upstash cache backend configured';
+          if (txt) { txt.style.color = '#ff453a'; txt.textContent = 'Stopped: ' + fatalMsg; }
+          toast(fatalMsg, 'error', 7000);
+          if (res.upstashError && !silent) {
+            var cbox = document.getElementById('upstashCredsBox');
+            if (cbox) cbox.classList.remove('hidden');
+          }
+          break;
         }
+        retries++;
+        if (retries <= 4) {
+          chunkLimit = Math.max(8, Math.floor(chunkLimit * 0.6));
+          if (txt) txt.textContent = 'Folder ' + (folderIndex + 1) + ' retrying smaller batch (' + chunkLimit + '/req · attempt ' + retries + '/4)… Cached: ' + totalSaved;
+          await new Promise(function(r) { setTimeout(r, 750 * retries); });
+          continue;
+        }
+        var stopErr = (res && res.error) ? res.error : 'Network timeout';
+        if (txt) { txt.style.color = '#ff453a'; txt.textContent = 'Stopped at Folder ' + (folderIndex + 1) + ': ' + stopErr + ' (Cached: ' + totalSaved + ')'; }
+        if (!silent) toast('Backfill stopped: ' + stopErr, 'error', 6000);
         break;
       }
+      retries = 0;
+      chunkLimit = 18;
       totalSaved += (res.savedCount || 0);
       totalSkipped += (res.skippedCount || 0);
       totalFailed += (res.failedCount || 0);
@@ -1247,6 +1262,9 @@ async function startBackfillAllThumbs(driveFilter, silent) {
       if (pctEl) pctEl.textContent = pct + '%';
       if (fill) fill.style.width = pct + '%';
 
+      if (curIdx !== folderIndex && res.savedCount > 0) {
+        loadAdminUpstashStatus();
+      }
       done = !!res.done;
       folderIndex = curIdx;
       fileOffset = nextOffset;
@@ -1258,9 +1276,10 @@ async function startBackfillAllThumbs(driveFilter, silent) {
       loadAdminUpstashStatus();
     }
   } catch (e) {
+    if (txt) { txt.style.color = '#ff453a'; txt.textContent = 'Error: ' + e.message; }
     if (!silent) toast('Backfill error: ' + e.message, 'error');
   } finally {
-    if (btn) btn.disabled = false;
+    if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-wand-magic-sparkles"></i> Generate & Cache All Missing Thumbnails'; }
   }
 }
 
