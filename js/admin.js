@@ -561,7 +561,6 @@ async function updateAdminPolicy() {
   };
 
   // 1. Immediately persist to localStorage and memory so UI never reverts on refresh
-  try { localStorage.setItem('td_policy', JSON.stringify(policy)); } catch(e){}
   if (!S.db) S.db = {};
   S.db.policy = policy;
   if (typeof cacheDBLocally === 'function') cacheDBLocally(S.db);
@@ -571,7 +570,6 @@ async function updateAdminPolicy() {
     var res = await apiSetPolicy(policy);
     if (res && res.ok) {
       S.db.policy = res.policy;
-      try { localStorage.setItem('td_policy', JSON.stringify(res.policy)); } catch(e){}
       if (typeof cacheDBLocally === 'function') cacheDBLocally(S.db);
       toast('Permissions policy updated successfully!', 'success');
     } else {

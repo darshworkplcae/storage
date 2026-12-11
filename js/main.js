@@ -367,25 +367,16 @@ async function init() {
 
   // Try to restore session from localStorage with server-side validation
   loadSes();
-function syncLocalPolicy() {
-  try {
-    var rawPol = localStorage.getItem('td_policy');
-    if (rawPol) {
-      var p = JSON.parse(rawPol);
-      if (!S.db) S.db = {};
-      S.db.policy = Object.assign({}, S.db.policy || {}, p);
-    }
-  } catch(e){}
-}
-
   if(S.ses.token) {
-    var ver = await apiFetch('auth/verify').catch(function(){return null;});
+    // Run auth verify + DB fetch in parallel to eliminate 1 full network round-trip on load
+    var pair = await Promise.all([
+      apiFetch('auth/verify').catch(function(){return null;}),
+      apiFetchDB().catch(function(){return null;})
+    ]);
+    var ver = pair[0], db = pair[1];
     if(ver && ver.valid) {
-      var db = await apiFetchDB().catch(function(){return null;});
       if(db && !db.error) {
         S.db = db;
-        syncLocalPolicy();
-        if (typeof cacheDBLocally === 'function') cacheDBLocally(S.db);
         if (S.db && S.db.files) tmSyncWithServer(S.db.files);
         updateSidebarProfile();
         updateNavVisibility();
@@ -396,20 +387,6 @@ function syncLocalPolicy() {
         renderTM();
         handleInitialHash();
         return;
-      } else {
-        var localCached = (typeof getCachedLocalDB === 'function') ? getCachedLocalDB() : null;
-        if (localCached) {
-          S.db = localCached;
-          syncLocalPolicy();
-          updateSidebarProfile();
-          updateNavVisibility();
-          renderSidebarStorage();
-          showAppShell();
-          wireEvents();
-          renderTM();
-          handleInitialHash();
-          return;
-        }
       }
     } else {
       // Session expired or invalid on current database backend
@@ -419,14 +396,6 @@ function syncLocalPolicy() {
 
   // Not logged in: show Open Drive view (friends photo/video drive) with Sign In button on top!
   S.db = await apiFetchDB().catch(function(){return null;});
-  if (!S.db || S.db.error) {
-    var localCached = (typeof getCachedLocalDB === 'function') ? getCachedLocalDB() : null;
-    if (localCached) S.db = localCached;
-  }
-  syncLocalPolicy();
-  if (S.db && typeof cacheDBLocally === 'function') {
-    cacheDBLocally(S.db);
-  }
   if(S.db && S.db.files) tmSyncWithServer(S.db.files);
   showAppShell();
   updateSidebarProfile();

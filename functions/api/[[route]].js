@@ -470,23 +470,70 @@ async function hVerifySes(req,env){const r=await vSes(req,env,null);if(!r)return
 function syncDriveUsage(db){
   // Preserve real Google Drive quota (do not overwrite with only TeleDrive-uploaded files)
 }
-function sDrv(d){
+function sDrv(d, isAdmin){
   if(!d) return d;
-  return {
-    ...d,
-    encToken: undefined,
-    passwordHash: undefined,
+  const pub = {
+    id: d.id,
+    name: d.name,
+    color: d.color || '#4e86f5',
+    capacity: d.capacity || 0,
+    usedBytes: d.usedBytes || 0,
     hasPassword: !!d.passwordHash,
     passwordHint: d.passwordHint || null,
     isOpenDrive: !!d.isOpenDrive
   };
+  if (isAdmin) {
+    pub.email = d.email || '';
+    pub.picture = d.picture || '';
+    pub.rootFolderId = d.rootFolderId || null;
+    pub.createdAt = d.createdAt || null;
+  }
+  return pub;
 }
-function sFold(f){
+function sFold(f, isAdmin){
   if(!f) return f;
-  const o = {...f};
-  delete o.passwordHash;
-  delete o.encPassword;
-  return o;
+  const pub = {
+    id: f.id,
+    driveId: f.driveId,
+    parentId: f.parentId || null,
+    name: f.name,
+    date: f.date,
+    isLocked: !!f.isLocked,
+    passwordHint: f.passwordHint || null,
+    trashed: !!f.trashed,
+    trashedAt: f.trashedAt || null
+  };
+  if (isAdmin) {
+    pub.googleFolderId = f.googleFolderId || null;
+    pub.adminOnly = !!f.adminOnly;
+    if (Array.isArray(f.allowedUsers)) pub.allowedUsers = f.allowedUsers;
+    if (f.createdBy) pub.createdBy = f.createdBy;
+  }
+  return pub;
+}
+function sFile(f, isAdmin){
+  if(!f) return f;
+  const pub = {
+    id: f.id,
+    googleFileId: f.googleFileId,
+    driveId: f.driveId,
+    folderId: f.folderId || null,
+    name: f.name,
+    size: f.size || 0,
+    mimeType: f.mimeType || 'application/octet-stream',
+    date: f.date,
+    starred: !!f.starred,
+    trashed: !!f.trashed,
+    trashedAt: f.trashedAt || null,
+    restoreRequested: !!f.restoreRequested
+  };
+  if (isAdmin) {
+    pub.adminOnly = !!f.adminOnly;
+    if (Array.isArray(f.allowedUsers)) pub.allowedUsers = f.allowedUsers;
+    if (f.uploadedBy) pub.uploadedBy = f.uploadedBy;
+    if (f.trashedBy) pub.trashedBy = f.trashedBy;
+  }
+  return pub;
 }
 function getOpenDriveIds(db){
   if(!db) return [];
@@ -563,29 +610,30 @@ async function hDB(req,env){
   const r=await vSes(req,env,null);
   const openIds = getOpenDriveIds(db);
   if(r==='admin'){
-    return J({
-      ...db,
-      policy,
+    return new Response(JSON.stringify({
+      v: db.v,
+      openDriveId: db.openDriveId,
       openDriveIds: openIds,
-      drives:(db.drives||[]).map(sDrv),
-      folders:(db.folders||[]).map(sFold),
-      activityLog:(db.activityLog||[]),
-      users:(db.users||[])
-    });
+      policy,
+      drives:(db.drives||[]).map(d => sDrv(d, true)),
+      files:(db.files||[]).map(f => sFile(f, true)),
+      folders:(db.folders||[]).map(f => sFold(f, true)),
+      activityLog:(db.activityLog||[]).slice(0, 100),
+      users:(db.users||[]).map(u => ({ id: u.id, username: u.username, allowedDrives: u.allowedDrives || 'all', createdAt: u.createdAt || null }))
+    }), { status: 200, headers: { ...COR, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
   }
   if(r){
     const u=(db.users||[]).find(x=>x.id===r);
     const allowed = u ? u.allowedDrives : null;
     const allowedList = (allowed && allowed !== 'all') ? (Array.isArray(allowed) ? allowed : [allowed]) : null;
-    const userDrives = (db.drives||[]).filter(d => !allowedList || allowedList.includes(d.id)).map(sDrv);
+    const userDrives = (db.drives||[]).filter(d => !allowedList || allowedList.includes(d.id)).map(d => sDrv(d, false));
     const userDriveIds = userDrives.map(d => d.id);
-    const userFolders = (db.folders||[]).filter(f => userDriveIds.includes(f.driveId) && !f.destroyed && !f.adminOnly && (!f.allowedUsers || !f.allowedUsers.length || f.allowedUsers.includes(r))).map(sFold);
+    const userFolders = (db.folders||[]).filter(f => userDriveIds.includes(f.driveId) && !f.destroyed && !f.adminOnly && (!f.allowedUsers || !f.allowedUsers.length || f.allowedUsers.includes(r))).map(f => sFold(f, false));
     const visibleFolderIds = new Set(userFolders.map(f => f.id));
-    const userFiles = (db.files||[]).filter(f => userDriveIds.includes(f.driveId) && !f.destroyed && !f.adminOnly && (!f.allowedUsers || !f.allowedUsers.length || f.allowedUsers.includes(r)) && (!f.folderId || visibleFolderIds.has(f.folderId)));
-    const userLogs = (db.activityLog||[]).filter(l => !l.driveId || userDriveIds.includes(l.driveId));
-    return J({
+    const userFiles = (db.files||[]).filter(f => userDriveIds.includes(f.driveId) && !f.destroyed && !f.adminOnly && (!f.allowedUsers || !f.allowedUsers.length || f.allowedUsers.includes(r)) && (!f.folderId || visibleFolderIds.has(f.folderId))).map(f => sFile(f, false));
+    const userLogs = (db.activityLog||[]).filter(l => !l.driveId || userDriveIds.includes(l.driveId)).slice(0, 100);
+    return new Response(JSON.stringify({
       v: db.v,
-      openDriveId: db.openDriveId,
       openDriveIds: openIds,
       policy,
       drives: userDrives,
@@ -593,15 +641,12 @@ async function hDB(req,env){
       folders: userFolders,
       activityLog: userLogs,
       users: u ? [{ id: u.id, username: u.username }] : []
-    });
+    }), { status: 200, headers: { ...COR, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
   }
 
-  // Guest visitor: Return only Open Drives (isOpenDrive: true or in openDriveIds)
-  // Private drives (not open) must NEVER be visible to guests.
-  const guestDrives = (db.drives||[]).filter(d => openIds.includes(d.id)).map(sDrv);
-  const guestDriveIds = guestDrives.map(d => d.id);
+  // Guest visitor: Return only Open Drives (isOpenDrive: true or in openDriveIds) with NO emails/pictures/hashes/tokens!
+  const guestDrives = (db.drives||[]).filter(d => openIds.includes(d.id)).map(d => sDrv(d, false));
 
-  // Check which guest drives are unlocked (either have no password, or token valid)
   const unlockedDriveIds = new Set();
   for (const d of guestDrives) {
     if (!d.hasPassword) {
@@ -612,13 +657,12 @@ async function hDB(req,env){
     }
   }
 
-  const guestFolders = (db.folders||[]).filter(f => unlockedDriveIds.has(f.driveId) && !f.destroyed && !f.adminOnly && (!f.allowedUsers || !f.allowedUsers.length)).map(sFold);
+  const guestFolders = (db.folders||[]).filter(f => unlockedDriveIds.has(f.driveId) && !f.destroyed && !f.adminOnly && (!f.allowedUsers || !f.allowedUsers.length)).map(f => sFold(f, false));
   const visibleFolderIds = new Set(guestFolders.map(f => f.id));
-  const guestFiles = (db.files||[]).filter(f => unlockedDriveIds.has(f.driveId) && !f.destroyed && !f.adminOnly && (!f.allowedUsers || !f.allowedUsers.length) && (!f.folderId || visibleFolderIds.has(f.folderId)));
+  const guestFiles = (db.files||[]).filter(f => unlockedDriveIds.has(f.driveId) && !f.destroyed && !f.adminOnly && (!f.allowedUsers || !f.allowedUsers.length) && (!f.folderId || visibleFolderIds.has(f.folderId))).map(f => sFile(f, false));
 
-  return J({
+  return new Response(JSON.stringify({
     v: db.v,
-    openDriveId: db.openDriveId,
     openDriveIds: openIds,
     policy,
     drives: guestDrives,
@@ -626,7 +670,7 @@ async function hDB(req,env){
     folders: guestFolders,
     activityLog: [],
     users: []
-  });
+  }), { status: 200, headers: { ...COR, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
 }
 async function hQ(req,env){
   const ses=await vSes(req,env,null);
@@ -945,6 +989,9 @@ async function hUI(req,env){
   if(!drv) return J({error:'Drive not found'},404);
   if(!ses && drv.passwordHash && !await vDriveToken(req, env, drv.id)){
     return J({error:'Drive is locked by password'},403);
+  }
+  if(parentFolderId && isFolderAccessDenied(parentFolderId, db, ses)){
+    return J({error:'Parent folder is protected'},403);
   }
   let at;
   try {
@@ -2192,6 +2239,7 @@ async function hRenameFile(req,env,fileId){
 
   const drv=(db.drives||[]).find(d=>d.id===file.driveId);
   if(!drv) return J({error:'Drive not found'},404);
+  if(!ses && drv.passwordHash && !await vDriveToken(req, env, drv.id)) return J({error:'Drive is locked by password'},403);
 
   // Update name in Google Drive
   try{
@@ -2232,12 +2280,14 @@ async function hRenameFolder(req,env,folderId){
     return J({error:'Renaming is disabled by administrator'},403);
   }
   if(folder.adminOnly && ses !== 'admin') return J({error:'Access denied'},403);
+  if(isFolderAccessDenied(folderId, db, ses)) return J({error:'Access denied'},403);
+
+  const drv=(db.drives||[]).find(d=>d.id===folder.driveId);
+  if(!ses && drv && drv.passwordHash && !await vDriveToken(req, env, drv.id)) return J({error:'Drive is locked by password'},403);
 
   const body=await req.json().catch(()=>({}));
   const newName=(body.name||'').trim();
   if(!newName) return J({error:'New folder name is required'},400);
-
-  const drv=(db.drives||[]).find(d=>d.id===folder.driveId);
   if(drv && folder.googleFolderId){
     try{
       const at=await gAT(env,drv.encToken);
@@ -2270,6 +2320,10 @@ async function hDF(req,env,fileId){
   if(db.policy && db.policy.allowUserDelete === false && ses !== 'admin'){
     return J({error:'File deletions are disabled by administrator'}, 403);
   }
+  if((file.adminOnly || file.destroyed) && ses !== 'admin') return J({error:'Access denied'}, 403);
+  if(isFolderAccessDenied(file.folderId, db, ses)) return J({error:'Access denied'}, 403);
+  const fDrv = (db.drives||[]).find(d=>d.id===file.driveId);
+  if(!ses && fDrv && fDrv.passwordHash && !await vDriveToken(req, env, fDrv.id)) return J({error:'Drive is locked by password'}, 403);
 
   // Soft delete to Recycle Bin
   file.trashed = true;
@@ -2362,11 +2416,22 @@ async function hBatchTrash(req,env){
     return J({error:'File deletions are disabled by administrator'}, 403);
   }
   const now=new Date().toISOString();
+  const unlockedCache = new Map();
+  async function canTouchDrive(dId) {
+    if (ses === 'admin') return true;
+    if (ses) return true;
+    if (!isDriveOpen(dId, db)) return false;
+    if (unlockedCache.has(dId)) return unlockedCache.get(dId);
+    const d = (db.drives||[]).find(x=>x.id===dId);
+    const ok = !d || !d.passwordHash || await vDriveToken(req, env, dId);
+    unlockedCache.set(dId, ok);
+    return ok;
+  }
   let count=0;
-  (db.files||[]).forEach(f=>{
+  for (const f of (db.files||[])) {
     if(fileIds.includes(f.id)||fileIds.includes(f.googleFileId)){
-      const isOpenTarget=isDriveOpen(f.driveId,db);
-      if(ses||isOpenTarget){
+      if ((f.adminOnly || f.destroyed || isFolderAccessDenied(f.folderId, db, ses)) && ses !== 'admin') continue;
+      if (await canTouchDrive(f.driveId)) {
         f.trashed=true;
         f.trashedAt=now;
         f.trashedBy=ses||'guest';
@@ -2374,17 +2439,17 @@ async function hBatchTrash(req,env){
         count++;
       }
     }
-  });
-  (db.folders||[]).forEach(f=>{
+  }
+  for (const f of (db.folders||[])) {
     if(fileIds.includes(f.id)){
-      const isOpenTarget=isDriveOpen(f.driveId,db);
-      if(ses||isOpenTarget){
+      if ((f.adminOnly || f.destroyed || isFolderAccessDenied(f.id, db, ses)) && ses !== 'admin') continue;
+      if (await canTouchDrive(f.driveId)) {
         f.trashed=true;
         f.trashedAt=now;
         count++;
       }
     }
-  });
+  }
   syncDriveUsage(db);
   if(!db.activityLog) db.activityLog=[];
   db.activityLog.unshift({id:uid(),type:'trash_batch',count,by:ses||'guest',ts:now});
@@ -4428,6 +4493,10 @@ async function hRF(req,env,fId){
   if(db.policy && db.policy.allowUserDelete === false && ses !== 'admin'){
     return J({error:'Folder deletions are disabled by administrator'}, 403);
   }
+  if((folder.adminOnly || folder.destroyed) && ses !== 'admin') return J({error:'Access denied'}, 403);
+  if(isFolderAccessDenied(fId, db, ses)) return J({error:'Access denied'}, 403);
+  const rDrv = (db.drives||[]).find(d=>d.id===folder.driveId);
+  if(!ses && rDrv && rDrv.passwordHash && !await vDriveToken(req, env, rDrv.id)) return J({error:'Drive is locked by password'}, 403);
 
   function allFolderIds(id){
     const ids=[id];
@@ -4767,6 +4836,9 @@ async function hStar(req,env,fileId){
   const isOpenTarget=isDriveOpen(file.driveId,db);
   const ses=await vSes(req,env,null);
   if(!ses && !isOpenTarget) return J({error:'Sign in required'},401);
+  if((file.adminOnly || file.destroyed || isFolderAccessDenied(file.folderId, db, ses)) && ses !== 'admin') return J({error:'Access denied'},403);
+  const stDrv=(db.drives||[]).find(d=>d.id===file.driveId);
+  if(!ses && stDrv && stDrv.passwordHash && !await vDriveToken(req, env, stDrv.id)) return J({error:'Drive is locked'},403);
   file.starred = !file.starred;
   await uSet(env,'td:db',db);
   return J({ok:true,starred:file.starred});

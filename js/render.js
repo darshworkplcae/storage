@@ -358,8 +358,11 @@ function renderFilesPage(driveId, folderId){
   if (!window._folderThumbCache) window._folderThumbCache = {};
   const hasPackLoaded = !!window._folderThumbCache[pk];
   const hasMedia = files.some(function(f){ const c = ftCfg(f.name, f.mimeType).cat; return c === 'image' || c === 'video'; });
+  const INITIAL_CHUNK = 48;
+  const firstFiles = gridView ? files.slice(0, INITIAL_CHUNK) : files;
+  const hasMoreFiles = gridView && files.length > INITIAL_CHUNK;
   const html=gridView
-    ?`<div class="file-grid ${sz}">${folders.map(f=>folderCard(f)).join('')}${files.map(f=>fileCard(f)).join('')}</div>`
+    ?`<div class="file-grid ${sz}" id="fileGridContainer">${folders.map(f=>folderCard(f)).join('')}${firstFiles.map(f=>fileCard(f)).join('')}${hasMoreFiles?'<div id="gridScrollSentinel" style="height:24px;grid-column:1/-1"></div>':''}</div>`
     :`<div class="file-list"><div class="fl-hdr"><span>Name</span><span>Size</span><span>Date</span><span></span></div>${folders.map(f=>folderRow(f)).join('')}${files.map(f=>fileRow(f)).join('')}</div>`;
 
   const isAdminUser = S.ses && S.ses.role === 'admin';
@@ -373,6 +376,7 @@ function renderFilesPage(driveId, folderId){
       </span>`
     : '';
 
+  if (window._activeThumbObserver) { try { window._activeThumbObserver.disconnect(); } catch(e) {} window._activeThumbObserver = null; }
   pc.innerHTML=`<div class="explorer-page">
     <div class="ex-toolbar">${toolbarHtml(driveId,folderId)}</div>
     <div class="ex-content" id="exContent">${html}</div>
@@ -380,29 +384,95 @@ function renderFilesPage(driveId, folderId){
   </div>`;
   wireToolbar();
   setupDragDrop();
-  if (gridView && hasMedia && !hasPackLoaded && typeof apiFetchFolderThumbPack === 'function') {
-    apiFetchFolderThumbPack(driveId, folderId).then(function(res) {
-      var thumbs = (res && res.thumbs) ? res.thumbs : {};
-      window._folderThumbCache[pk] = thumbs;
-      if (S.ses && S.ses.role === 'admin') {
-        var kvCntEl = document.getElementById('adminKvCountText');
-        var cachedNow = mediaFilesList.filter(function(f){ return !!thumbs[f.googleFileId]; }).length;
-        if (kvCntEl) kvCntEl.textContent = cachedNow + '/' + mediaFilesList.length + ' KV Cached';
-        var cBtn = document.getElementById('adminCacheFolderBtn');
-        if (cBtn && cachedNow >= mediaFilesList.length) cBtn.style.display = 'none';
+
+  if (gridView) {
+    var scrollRoot = $('exContent');
+    var packFailed = false;
+    var renderCursor = firstFiles.length;
+    function applyThumbSrc(img) {
+      if (!img || !img.isConnected || img.dataset.thumbLoaded === '1') return;
+      var gid = img.getAttribute('data-gid');
+      var tKey = img.getAttribute('data-thumb-key');
+      var defSrc = img.getAttribute('data-deferred-src');
+      var pack = window._folderThumbCache && window._folderThumbCache[pk];
+      var srcVal = (pack && gid && pack[gid]) || (tKey ? getCachedThumb(tKey) : null);
+      if (!srcVal && (pack || !hasMedia || packFailed)) srcVal = defSrc;
+      if (srcVal) {
+        img.dataset.thumbLoaded = '1';
+        img.src = srcVal;
+        if (window._activeThumbObserver) window._activeThumbObserver.unobserve(img);
       }
-      pc.querySelectorAll('img[data-gid]').forEach(function(img) {
-        var gid = img.getAttribute('data-gid');
-        var defSrc = img.getAttribute('data-deferred-src');
-        if (gid && thumbs[gid]) { img.src = thumbs[gid]; }
-        else if (defSrc && (!img.getAttribute('src') || img.getAttribute('src').startsWith('data:image/gif'))) { img.src = defSrc; }
+    }
+
+    var thumbObserver = ('IntersectionObserver' in window && scrollRoot)
+      ? new IntersectionObserver(function(entries) {
+          for (var i = 0; i < entries.length; i++) {
+            var ent = entries[i];
+            if (!ent.isIntersecting) continue;
+            if (ent.target.id === 'gridScrollSentinel') {
+              if (renderCursor < files.length) {
+                var nextSlice = files.slice(renderCursor, renderCursor + 48);
+                renderCursor += nextSlice.length;
+                var sent = document.getElementById('gridScrollSentinel');
+                if (sent) {
+                  sent.insertAdjacentHTML('beforebegin', nextSlice.map(function(f){ return fileCard(f); }).join(''));
+                  var gridEl = document.getElementById('fileGridContainer');
+                  if (gridEl) {
+                    gridEl.querySelectorAll('img[data-deferred-src]:not([data-observed])').forEach(function(im) {
+                      im.setAttribute('data-observed', '1');
+                      thumbObserver.observe(im);
+                    });
+                  }
+                  if (renderCursor >= files.length) sent.remove();
+                }
+              }
+              continue;
+            }
+            applyThumbSrc(ent.target);
+          }
+        }, { root: scrollRoot, rootMargin: '320px 0px' })
+      : null;
+    window._activeThumbObserver = thumbObserver;
+
+    function observeImgsInContainer() {
+      pc.querySelectorAll('img[data-deferred-src]:not([data-observed])').forEach(function(im) {
+        im.setAttribute('data-observed', '1');
+        if (thumbObserver) thumbObserver.observe(im);
+        else applyThumbSrc(im);
       });
-    }).catch(function() {
-      pc.querySelectorAll('img[data-deferred-src]').forEach(function(img) {
-        var defSrc = img.getAttribute('data-deferred-src');
-        if (defSrc && (!img.getAttribute('src') || img.getAttribute('src').startsWith('data:image/gif'))) { img.src = defSrc; }
+      var sent = document.getElementById('gridScrollSentinel');
+      if (sent && thumbObserver) thumbObserver.observe(sent);
+    }
+    observeImgsInContainer();
+
+    function hydrateVisibleOnly() {
+      if (!scrollRoot) return;
+      var rootRect = scrollRoot.getBoundingClientRect();
+      pc.querySelectorAll('img[data-deferred-src]:not([data-thumb-loaded="1"])').forEach(function(im) {
+        var r = im.getBoundingClientRect();
+        if (r.bottom >= rootRect.top - 320 && r.top <= rootRect.bottom + 320) {
+          applyThumbSrc(im);
+        }
       });
-    });
+    }
+
+    if (hasMedia && !hasPackLoaded && typeof apiFetchFolderThumbPack === 'function') {
+      apiFetchFolderThumbPack(driveId, folderId).then(function(res) {
+        var thumbs = (res && res.thumbs) ? res.thumbs : {};
+        window._folderThumbCache[pk] = thumbs;
+        if (S.ses && S.ses.role === 'admin') {
+          var kvCntEl = document.getElementById('adminKvCountText');
+          var cachedNow = mediaFilesList.filter(function(f){ return !!thumbs[f.googleFileId]; }).length;
+          if (kvCntEl) kvCntEl.textContent = cachedNow + '/' + mediaFilesList.length + ' KV Cached';
+          var cBtn = document.getElementById('adminCacheFolderBtn');
+          if (cBtn && cachedNow >= mediaFilesList.length) cBtn.style.display = 'none';
+        }
+        hydrateVisibleOnly();
+      }).catch(function() {
+        packFailed = true;
+        hydrateVisibleOnly();
+      });
+    }
   }
 }
 
@@ -830,13 +900,7 @@ function fileCard(f){
     isArchive ? `openArchiveViewer('${esc(f.id)}')` :
     (canDownload ? `downloadFile('${esc(f.id)}')` : `toast('File downloads disabled by administrator','warning')`);
 
-  const pk = (driveId || '') + ':' + (f.folderId || 'root');
-  const packMap = window._folderThumbCache && window._folderThumbCache[pk];
-  const packSrc = (packMap && f.googleFileId && packMap[f.googleFileId]) ? packMap[f.googleFileId] : null;
-  const packReady = !!packMap;
   const blankGif = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
-  const imgInitialSrc = packSrc || getCachedThumb('td_ithumb_' + f.googleFileId) || getCachedThumb('td_ithumb_' + f.id) || (packReady ? thumbUrl : blankGif);
-  const vidInitialSrc = packSrc || getCachedThumb('td_vthumb_' + f.googleFileId) || getCachedThumb('td_vthumb_' + f.id) || (packReady ? thumbUrl : blankGif);
 
   return `<div class="fg-card ${isImage?'is-image':isVideo?'is-video':''} ${isSelected ? 'is-selected' : ''}" data-item-id="${esc(f.id)}" ondblclick="${dblAction}" onclick="handleCardClick('${esc(f.id)}', event)">
     <div class="card-select-btn ${isSelected ? 'selected' : ''}" onclick="event.stopPropagation(); toggleFileSelect('${esc(f.id)}')" title="Select file">
@@ -844,19 +908,19 @@ function fileCard(f){
     </div>
     ${isImage ? `
       <div class="fg-thumb-wrap">
-        <img class="fg-thumb" src="${imgInitialSrc}" data-gid="${esc(f.googleFileId||'')}" data-deferred-src="${thumbUrl}" alt="${esc(f.name)}" loading="lazy" decoding="async" data-col="${cfg.col}" data-icon="${cfg.icon}" onerror="handleImageThumbFallback(this)">
+        <img class="fg-thumb" src="${blankGif}" data-gid="${esc(f.googleFileId||'')}" data-thumb-key="td_ithumb_${esc(f.googleFileId||f.id)}" data-deferred-src="${thumbUrl}" alt="${esc(f.name)}" decoding="async" data-col="${cfg.col}" data-icon="${cfg.icon}" onerror="handleImageThumbFallback(this)">
         <div class="thumb-hover-overlay"><i class="fas fa-eye"></i></div>
       </div>
     ` : isVideo ? `
       <div class="fg-thumb-wrap video-thumb-wrap">
-        <img class="fg-thumb video-fg-thumb" src="${vidInitialSrc}" data-deferred-src="${thumbUrl}" data-drive-id="${esc(driveId)}" data-folder-id="${esc(f.folderId||'')}" alt="${esc(f.name)}" loading="lazy" decoding="async" data-vid-url="${previewUrl}" data-vid-id="${esc(f.id)}" data-gid="${esc(f.googleFileId||'')}" onerror="handleVideoThumbFallback(this)">
+        <img class="fg-thumb video-fg-thumb" src="${blankGif}" data-thumb-key="td_vthumb_${esc(f.googleFileId||f.id)}" data-deferred-src="${thumbUrl}" data-drive-id="${esc(driveId)}" data-folder-id="${esc(f.folderId||'')}" alt="${esc(f.name)}" decoding="async" data-vid-url="${previewUrl}" data-vid-id="${esc(f.id)}" data-gid="${esc(f.googleFileId||'')}" onerror="handleVideoThumbFallback(this)">
         <div class="video-play-badge"><i class="fas fa-play"></i></div>
         <span class="video-tag-pill">VIDEO</span>
         <div class="thumb-hover-overlay"><i class="fas fa-play"></i></div>
       </div>
     ` : (isDoc || isPdf) ? `
       <div class="fg-thumb-wrap doc-thumb-wrap">
-        <img class="fg-thumb doc-fg-thumb" src="${thumbUrl}" alt="${esc(f.name)}" loading="lazy" decoding="async" data-col="${cfg.col}" data-icon="${cfg.icon}" data-pill="${docPillText}" onerror="handleDocThumbFallback(this)">
+        <img class="fg-thumb doc-fg-thumb" src="${blankGif}" data-deferred-src="${thumbUrl}" alt="${esc(f.name)}" decoding="async" data-col="${cfg.col}" data-icon="${cfg.icon}" data-pill="${docPillText}" onerror="handleDocThumbFallback(this)">
         <div class="doc-badge-pill" style="background:${cfg.col}">${docPillText}</div>
         <div class="thumb-hover-overlay"><i class="fas fa-eye"></i></div>
       </div>

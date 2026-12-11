@@ -109,44 +109,18 @@ function tmSyncWithServer(dbFiles) {
   } catch(e) {}
 }
 
+// Security: Purge legacy plaintext td_cached_db & td_policy from localStorage so no emails, hashes, or policies are exposed in DevTools!
+try {
+  localStorage.removeItem('td_cached_db');
+  localStorage.removeItem('td_policy');
+} catch(e) {}
+
 function cacheDBLocally(db) {
-  if (!db || typeof db !== 'object') return;
-  try {
-    var pol = db.policy;
-    if (!pol) {
-      try {
-        var rawP = localStorage.getItem('td_policy');
-        if (rawP) pol = JSON.parse(rawP);
-      } catch(e){}
-    }
-    localStorage.setItem('td_cached_db', JSON.stringify({
-      v: db.v,
-      openDriveId: db.openDriveId,
-      openDriveIds: db.openDriveIds,
-      policy: pol,
-      drives: db.drives,
-      folders: db.folders,
-      files: (db.files || []).slice(0, 15000),
-      time: Date.now()
-    }));
-  } catch(e) {}
+  // Keep DB strictly in volatile RAM (S.db) — never persist sensitive metadata or policy in DevTools localStorage.
 }
 
 function getCachedLocalDB() {
-  try {
-    var raw = localStorage.getItem('td_cached_db');
-    if (!raw) return null;
-    var parsed = JSON.parse(raw);
-    try {
-      var rawP = localStorage.getItem('td_policy');
-      if (rawP) {
-        parsed.policy = Object.assign({}, parsed.policy || {}, JSON.parse(rawP));
-      }
-    } catch(e){}
-    return parsed;
-  } catch(e) {
-    return null;
-  }
+  return null;
 }
 
 function tmAdd(id, name, size) {
