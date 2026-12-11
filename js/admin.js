@@ -1212,15 +1212,16 @@ async function startBackfillAllThumbs(driveFilter, silent) {
   var totalSkipped = 0;
   var totalFailed = 0;
   var done = false;
-  var chunkLimit = 18;
+  var chunkLimit = 14;
   var retries = 0;
+  var skippedFolders = 0;
 
   try {
     while (!done) {
-      var res = await apiAdminBackfillThumbs(driveFilter || null, folderIndex, fileOffset, chunkLimit);
+      var res = await apiAdminBackfillThumbs(driveFilter || null, folderIndex, fileOffset, chunkLimit, null, retries > 0);
       if (!res || res.error) {
         if (res && (res.kvError || res.upstashError)) {
-          var fatalMsg = res.kvError ? ('Cloudflare KV limit/error: ' + res.error) : 'No KV/Upstash cache backend configured';
+          var fatalMsg = res.kvError ? ('Cache limit/error: ' + res.error) : 'No R2/KV/Upstash cache backend configured';
           if (txt) { txt.style.color = '#ff453a'; txt.textContent = 'Stopped: ' + fatalMsg; }
           toast(fatalMsg, 'error', 7000);
           if (res.upstashError && !silent) {
@@ -1230,20 +1231,23 @@ async function startBackfillAllThumbs(driveFilter, silent) {
           break;
         }
         retries++;
-        if (retries <= 6) {
-          chunkLimit = Math.max(8, Math.floor(chunkLimit * 0.65));
-          var waitMs = Math.min(15000, 1500 * retries);
-          if (txt) txt.textContent = 'Folder ' + (folderIndex + 1) + ' cooling down (' + Math.round(waitMs/1000) + 's · attempt ' + retries + '/6)… Cached: ' + totalSaved;
+        if (retries <= 5) {
+          chunkLimit = Math.max(5, Math.floor(chunkLimit * 0.6));
+          var waitMs = Math.min(10000, 1400 * retries);
+          if (txt) txt.textContent = 'Folder ' + (folderIndex + 1) + ' retrying lightweight batch (' + chunkLimit + ' files · ' + retries + '/5)… Cached: ' + totalSaved;
           await new Promise(function(r) { setTimeout(r, waitMs); });
           continue;
         }
-        var stopErr = (res && res.error) ? res.error : 'Network timeout';
-        if (txt) { txt.style.color = '#ff453a'; txt.textContent = 'Stopped at Folder ' + (folderIndex + 1) + ': ' + stopErr + ' (Cached: ' + totalSaved + ')'; }
-        if (!silent) toast('Backfill stopped: ' + stopErr, 'error', 6000);
-        break;
+        skippedFolders++;
+        toast('Folder ' + (folderIndex + 1) + ' had a timeout — skipping to next folder!', 'warning', 4500);
+        retries = 0;
+        chunkLimit = 14;
+        folderIndex = folderIndex + 1;
+        fileOffset = 0;
+        continue;
       }
       retries = 0;
-      chunkLimit = 18;
+      chunkLimit = 14;
       totalSaved += (res.savedCount || 0);
       totalSkipped += (res.skippedCount || 0);
       totalFailed += (res.failedCount || 0);
@@ -1269,7 +1273,7 @@ async function startBackfillAllThumbs(driveFilter, silent) {
       done = !!res.done;
       folderIndex = curIdx;
       fileOffset = nextOffset;
-      if (!done) await new Promise(function(r) { setTimeout(r, 180); });
+      if (!done) await new Promise(function(r) { setTimeout(r, 220); });
     }
     if (done) {
       if (!silent || totalSaved > 0) {

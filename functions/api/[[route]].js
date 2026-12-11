@@ -90,7 +90,7 @@ function sanitizeDBFolders(db) {
 
 let _memDBCacheFetchedAt = 0;
 async function uGet(env,key,allowWarmMem){
-  if (allowWarmMem && key === 'td:db' && _memDBCache && (Date.now() - _memDBCacheFetchedAt) < 15000) {
+  if (allowWarmMem && key === 'td:db' && _memDBCache && (Date.now() - _memDBCacheFetchedAt) < 60000) {
     return _memDBCache;
   }
   const kv=getKV(env);
@@ -1704,7 +1704,8 @@ async function hAdminBackfillThumbs(req, env) {
   const folderFilter = hasFolderFilter ? (body.folderId === 'root' || body.folderId === null ? null : body.folderId) : undefined;
   const folderCursor = parseInt(body.folderIndex || 0, 10) || 0;
   const fileOffset = parseInt(body.fileOffset || 0, 10) || 0;
-  const chunkLimit = Math.min(18, Math.max(4, parseInt(body.limit || 18, 10) || 18));
+  const forceDirect = !!body.directMode;
+  const chunkLimit = Math.min(16, Math.max(4, parseInt(body.limit || 14, 10) || 14));
   const MEDIA_EXT_RE = /\.(jpe?g|jpe|jfif|png|webp|gif|bmp|heic|heif|avif|svg|ico|tiff?|raw|dng|cr2|nef|arw|orf|sr2|mp4|m4v|mov|mkv|avi|webm|wmv|flv|3gp|3g2|mpe?g|ts|mts|m2ts|vob|ogv|rmvb|divx|asf|f4v)$/i;
 
   // Build list of (driveId, folderId, googleFolderId) buckets that contain image/video files (all extensions)
@@ -1747,11 +1748,14 @@ async function hAdminBackfillThumbs(req, env) {
   const existingPack = await readFolderThumbPack(env, db, thKey);
   const existingSet = new Set(Object.keys(existingPack || {}));
 
-  // Fixed-array cursor over bucket.files so already-cached files are skipped cleanly without index drift!
+  // For huge folders (>250 files) or directMode retries, use lightweight per-file metadata (<=10 files -> <1ms CPU, zero big files.list JSON!)
+  const usePerFileMeta = forceDirect || bucket.files.length > 250 || !bucket.googleFolderId;
+  const effectiveCap = usePerFileMeta ? Math.min(chunkLimit, 10) : chunkLimit;
+
   let cursor = Math.max(0, fileOffset);
   const slice = [];
   let alreadyCachedInStep = 0;
-  while (cursor < bucket.files.length && slice.length < chunkLimit) {
+  while (cursor < bucket.files.length && slice.length < effectiveCap) {
     const candidate = bucket.files[cursor++];
     if (existingSet.has(candidate.googleFileId)) {
       alreadyCachedInStep++;
@@ -1782,38 +1786,40 @@ async function hAdminBackfillThumbs(req, env) {
     return J({ ok: true, done: folderCursor + 1 >= buckets.length, nextFolderIndex: folderCursor + 1, nextFileOffset: 0, totalBuckets: buckets.length, folderName: bucket.folderName, savedCount: 0, error: 'Token error for drive ' + drv.name });
   }
 
-  // Reuse cached thumbnailLink map for 90s inside large folders to save Google API calls & subrequests
   let linkMap = null;
-  const lmKey = bucket.googleFolderId || '';
-  const lmCached = lmKey ? _memLinkMapCache.get(lmKey) : null;
-  if (lmCached && (Date.now() - lmCached.ts) < 90000) {
-    linkMap = lmCached.map;
-  } else {
-    linkMap = new Map();
-    if (bucket.googleFolderId) {
-      let pt = '';
-      for (let page = 0; page < 4; page++) {
-        const q = encodeURIComponent(`'${bucket.googleFolderId}' in parents and trashed = false`);
-        const u = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,thumbnailLink,mimeType)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true${pt ? `&pageToken=${pt}` : ''}`;
-        const r = await fetch(u, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(8000) }).catch(() => ({ ok: false }));
-        if (!r.ok) break;
+  if (!usePerFileMeta) {
+    const lmKey = bucket.googleFolderId || '';
+    const lmCached = lmKey ? _memLinkMapCache.get(lmKey) : null;
+    if (lmCached && (Date.now() - lmCached.ts) < 90000) {
+      linkMap = lmCached.map;
+    } else {
+      linkMap = new Map();
+      const q = encodeURIComponent(`'${bucket.googleFolderId}' in parents and trashed = false`);
+      const u = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,thumbnailLink)&pageSize=300&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+      const r = await fetch(u, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(7000) }).catch(() => ({ ok: false }));
+      if (r.ok) {
         const d = await r.json().catch(() => ({}));
         if (d.files) d.files.forEach(gf => { if (gf.thumbnailLink) linkMap.set(gf.id, gf.thumbnailLink); });
-        pt = d.nextPageToken || '';
-        if (!pt) break;
+        if (_memLinkMapCache.size > 15) _memLinkMapCache.delete(_memLinkMapCache.keys().next().value);
+        _memLinkMapCache.set(lmKey, { ts: Date.now(), map: linkMap });
       }
-      if (_memLinkMapCache.size > 15) _memLinkMapCache.delete(_memLinkMapCache.keys().next().value);
-      _memLinkMapCache.set(lmKey, { ts: Date.now(), map: linkMap });
     }
   }
 
   const thumbItems = [];
   let failedCount = 0;
 
-  // Try unauthenticated Google CDN first (1 subrequest!), fallback with Bearer token only on 401/403 (max 18*2 + 5 < 50!)
   await Promise.all(slice.map(async (f) => {
     try {
-      const tLink = linkMap.get(f.googleFileId);
+      let tLink = linkMap ? linkMap.get(f.googleFileId) : null;
+      if (!tLink) {
+        const mUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.googleFileId)}?fields=thumbnailLink&supportsAllDrives=true`;
+        const mr = await fetch(mUrl, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false }));
+        if (mr.ok) {
+          const md = await mr.json().catch(() => ({}));
+          if (md && md.thumbnailLink) tLink = md.thumbnailLink;
+        }
+      }
       if (!tLink) {
         failedCount++;
         return;

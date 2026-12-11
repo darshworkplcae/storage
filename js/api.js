@@ -486,9 +486,10 @@ function apiAdminUpstashStatus() { return apiFetch('admin/upstash-config', { met
 function apiAdminUpstashSave(upstashUrl, upstashToken) {
   return apiFetch('admin/upstash-config', { method: 'POST', body: JSON.stringify({ upstashUrl: upstashUrl, upstashToken: upstashToken }) });
 }
-function apiAdminBackfillThumbs(driveId, folderIndex, fileOffset, limit, folderId) {
-  var body = { driveId: driveId || null, folderIndex: folderIndex || 0, fileOffset: fileOffset || 0, limit: limit || 18 };
-  if (folderId !== undefined) body.folderId = folderId;
+function apiAdminBackfillThumbs(driveId, folderIndex, fileOffset, limit, folderId, directMode) {
+  var body = { driveId: driveId || null, folderIndex: folderIndex || 0, fileOffset: fileOffset || 0, limit: limit || 14 };
+  if (folderId !== undefined && folderId !== null) body.folderId = folderId;
+  if (directMode) body.directMode = true;
   return apiFetch('admin/backfill-thumbs', { method: 'POST', body: JSON.stringify(body) });
 }
 function apiMakeFilePublic(googleFileId, driveId) {
