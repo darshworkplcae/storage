@@ -1239,7 +1239,8 @@
       $('metricTotal').textContent = '₹' + (d.totalExpenses || 0).toLocaleString();
       var perHead = (count > 0 && (d.totalExpenses || 0) > 0) ? Math.round((d.totalExpenses || 0) / count) : 0;
       $('metricShare').textContent = '₹' + perHead.toLocaleString();
-      $('metricSettled').textContent = '₹' + (d.totalSettled || 0).toLocaleString();
+      var settledAmt = (state.mutualSettlementEnabled && typeof d.mutualTotalSettled === 'number') ? d.mutualTotalSettled : (d.totalSettled || 0);
+      $('metricSettled').textContent = '₹' + settledAmt.toLocaleString();
       var remDue = (state.mutualSettlementEnabled && typeof d.mutualRemainingDue === 'number') ? d.mutualRemainingDue : (d.remainingDue || 0);
       $('metricRemaining').textContent = '₹' + remDue.toLocaleString();
       $('heroMembersCount').textContent = count + (count === 1 ? ' Member' : ' Members');

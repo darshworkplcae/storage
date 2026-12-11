@@ -5311,8 +5311,11 @@ async function hTripAPI(req, env, subpath, method) {
     const balances = {};
     membersSummary.forEach(m => balances[m.username] = m.netBalance);
 
+    const roundedTotalExpenses = Math.round(totalExpenses);
     const directRemainingDue = suggestions.reduce((sum, s) => sum + (s.amount || 0), 0);
     const mutualRemainingDue = mutualSuggestions.reduce((sum, s) => sum + (s.amount || 0), 0);
+    const directTotalSettled = Math.max(0, roundedTotalExpenses - directRemainingDue);
+    const mutualTotalSettled = Math.max(0, roundedTotalExpenses - mutualRemainingDue);
 
     return J({
       folderId,
@@ -5322,8 +5325,9 @@ async function hTripAPI(req, env, subpath, method) {
       hasSelectedMembers,
       tripMembers: allUsers,
       allRegisteredUsers: driveUsers.map(u => ({ id: u.id, name: u.name, username: u.username, upiId: u.upiId || '' })),
-      totalExpenses: Math.round(totalExpenses),
-      totalSettled: Math.round(totalSettled),
+      totalExpenses: roundedTotalExpenses,
+      totalSettled: directTotalSettled,
+      mutualTotalSettled,
       remainingDue: directRemainingDue,
       mutualRemainingDue,
       bills: trip.bills || [],
@@ -5786,8 +5790,11 @@ async function hTripAPI(req, env, subpath, method) {
           });
         });
 
+        const roundedTripTotal = Math.round(tripTotal);
+        const tripCleared = Math.max(0, roundedTripTotal - tripRemainingDue);
+
         totalLifetimeExpenses += tripTotal;
-        totalLifetimeSettled += tripSettled;
+        totalLifetimeSettled += tripCleared;
         totalLifetimeDue += tripRemainingDue;
 
         tripFoldersList.push({
@@ -5795,8 +5802,8 @@ async function hTripAPI(req, env, subpath, method) {
           driveId: dId,
           name: tripTitle,
           membersCount: Array.isArray(trip.members) ? trip.members.length : 0,
-          totalExpenses: Math.round(tripTotal),
-          totalSettled: Math.round(tripSettled),
+          totalExpenses: roundedTripTotal,
+          totalSettled: tripCleared,
           remainingDue: tripRemainingDue,
           billsCount: (trip.bills || []).length
         });
