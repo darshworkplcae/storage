@@ -182,12 +182,15 @@
         </div>
         
         <!-- Action Buttons -->
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 flex-wrap">
           <button onclick="openAddBillModal()" class="tap-active bg-gradient-to-r from-[#c96b32] to-[#b35922] hover:from-[#d6763a] hover:to-[#c26228] text-white font-bold text-xs px-3.5 py-2.5 rounded-xl shadow-md shadow-[#c96b32]/20 flex items-center gap-1.5 transition">
             <i class="fas fa-plus-circle"></i> Upload Bill
           </button>
           <button onclick="openAiScannerModal()" class="tap-active bg-[#2e261e] hover:bg-[#382f25] text-[var(--clay-light)] border border-[#524434] font-semibold text-xs px-3.5 py-2.5 rounded-xl flex items-center gap-1.5 transition" title="Free AI Scan Bill">
             <i class="fas fa-wand-magic-sparkles text-[var(--amber)]"></i> AI Scan Bill
+          </button>
+          <button onclick="shareTripWhatsApp()" class="tap-active bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/40 font-bold text-xs px-3.5 py-2.5 rounded-xl flex items-center gap-1.5 transition" title="Copy & share TripSplit summary on WhatsApp">
+            <i class="fab fa-whatsapp text-sm text-emerald-400"></i> WhatsApp Summary
           </button>
         </div>
       </div>
@@ -614,7 +617,7 @@
         <div class="grid grid-cols-2 gap-2">
           <div>
             <label class="block font-semibold mb-1 text-[var(--text-muted)]">Total Bill (₹)</label>
-            <input type="number" id="addBillAmount" placeholder="e.g. 3500" class="w-full bg-[var(--bg)] border border-[var(--border)] rounded-xl px-3 py-2 text-white font-bold text-amber-400 focus:outline-none focus:border-[#c96b32]">
+            <input type="number" id="addBillAmount" oninput="onBillAmountInput()" placeholder="e.g. 3500" class="w-full bg-[var(--bg)] border border-[var(--border)] rounded-xl px-3 py-2 text-white font-bold text-amber-400 focus:outline-none focus:border-[#c96b32]">
           </div>
           <div>
             <label class="block font-semibold mb-1 text-[var(--text-muted)]">Paid By</label>
@@ -626,12 +629,22 @@
 
         <!-- Split Members -->
         <div>
-          <div class="flex items-center justify-between mb-1.5">
+          <div class="flex items-center justify-between mb-1.5 gap-2 flex-wrap">
             <label class="font-semibold text-[var(--text-muted)]">Split Between Whom?</label>
-            <button onclick="toggleAllSplitCheckboxes()" class="text-[10px] text-[var(--clay-light)] hover:underline font-semibold">Select All</button>
+            <div class="flex items-center gap-1.5">
+              <div class="inline-flex rounded-lg bg-[var(--bg)] p-0.5 border border-[var(--border)]">
+                <button type="button" id="btnSplitModeEqual" onclick="setBillSplitMode('equal')" class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#c96b32] text-white transition">Equal Split</button>
+                <button type="button" id="btnSplitModeCustom" onclick="setBillSplitMode('custom')" class="px-2 py-0.5 rounded-md text-[10px] font-bold text-[var(--text-muted)] hover:text-white transition">Custom ₹</button>
+              </div>
+              <button type="button" onclick="toggleAllSplitCheckboxes()" class="text-[10px] text-[var(--clay-light)] hover:underline font-semibold ml-1">Select All</button>
+            </div>
           </div>
-          <div id="addBillMembersCheckboxes" class="grid grid-cols-2 sm:grid-cols-3 gap-1.5 p-2 bg-[var(--bg)] rounded-xl border border-[var(--border)] max-h-36 overflow-y-auto custom-scroll">
+          <div id="addBillMembersCheckboxes" class="grid grid-cols-2 sm:grid-cols-3 gap-1.5 p-2 bg-[var(--bg)] rounded-xl border border-[var(--border)] max-h-44 overflow-y-auto custom-scroll">
             <!-- Injected dynamically -->
+          </div>
+          <div id="customSplitSummaryRow" class="hidden mt-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--bg)]/80 border border-[var(--border)] flex items-center justify-between text-[11px]">
+            <span id="customSplitAssignedText" class="text-[var(--text-muted)] font-semibold">Assigned: ₹0 / ₹0</span>
+            <button type="button" onclick="equalizeCustomSplits()" class="text-[10px] text-amber-400 hover:text-amber-300 font-bold underline">Equalize All</button>
           </div>
         </div>
 
@@ -864,6 +877,8 @@
       users: [],
       selectedLoginUser: null,
       splitCheckboxes: new Set(),
+      splitMode: 'equal',
+      customSplits: {},
       currentPayTarget: null,
       uploadedReceiptBase64: null,
       uploadedQrBase64: null,
@@ -1910,7 +1925,7 @@
         : '';
 
       var bot = '<div class="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between text-[11px] text-[var(--text-muted)]">' +
-        '<span>Split ' + splitsCount + ' ways (₹' + perHead.toLocaleString() + '/each)</span>' +
+        '<span>' + (b.splitMode === 'custom' && b.customSplits ? ('<span class="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold mr-1">Custom Split</span> ' + splitsCount + ' ways') : ('Split ' + splitsCount + ' ways (₹' + perHead.toLocaleString() + '/each)')) + '</span>' +
         actionBtns +
         '</div>';
 
@@ -2039,6 +2054,8 @@
         return;
       }
       state.editingBillId = null;
+      state.splitMode = 'equal';
+      state.customSplits = {};
       var titleEl = $('addBillModalTitle');
       if (titleEl) titleEl.textContent = 'Add Trip Bill';
       var saveBtn = $('saveNewBillBtn');
@@ -2070,19 +2087,141 @@
       }
 
       usersToShow.forEach(function(u) {
-        state.splitCheckboxes.add(u.username);
+        state.splitCheckboxes.add(u.username.toLowerCase());
         var label = document.createElement('label');
-        label.className = 'flex items-center gap-1.5 p-1.5 rounded-lg bg-[var(--bg-surface)] hover:bg-[var(--card-hover)] cursor-pointer text-[11px] text-white';
-        label.innerHTML = '<input type="checkbox" value="' + u.username + '" checked class="rounded bg-black border-stone-700 text-[#c96b32] focus:ring-0"> <span>' + u.name + '</span>';
-        var cb = label.querySelector('input');
+        label.className = 'flex items-center justify-between gap-1.5 p-1.5 rounded-lg bg-[var(--bg-surface)] hover:bg-[var(--card-hover)] cursor-pointer text-[11px] text-white';
+        label.innerHTML = '<span class="flex items-center gap-1.5 min-w-0 truncate"><input type="checkbox" value="' + u.username + '" checked class="rounded bg-black border-stone-700 text-[#c96b32] focus:ring-0"> <span class="truncate">' + u.name + '</span></span>' +
+          '<input type="number" step="0.01" min="0" data-custom-user="' + u.username.toLowerCase() + '" placeholder="₹" onclick="event.stopPropagation()" oninput="onCustomSplitInput(\'' + u.username.toLowerCase() + '\', this.value)" class="custom-split-inp hidden w-16 bg-black/60 border border-stone-700 rounded px-1.5 py-0.5 text-[11px] text-amber-300 font-bold text-right focus:outline-none focus:border-[#c96b32]">';
+        var cb = label.querySelector('input[type="checkbox"]');
         cb.onchange = function() {
-          if (cb.checked) state.splitCheckboxes.add(u.username);
-          else state.splitCheckboxes.delete(u.username);
+          var key = u.username.toLowerCase();
+          if (cb.checked) state.splitCheckboxes.add(key);
+          else state.splitCheckboxes.delete(key);
+          if (state.splitMode === 'custom') updateCustomSplitSummary();
         };
         container.appendChild(label);
       });
 
+      setBillSplitMode('equal');
       $('addBillModal').classList.remove('hidden');
+    }
+
+    function setBillSplitMode(mode) {
+      state.splitMode = mode === 'custom' ? 'custom' : 'equal';
+      var eqBtn = $('btnSplitModeEqual');
+      var cuBtn = $('btnSplitModeCustom');
+      var sumRow = $('customSplitSummaryRow');
+      var container = $('addBillMembersCheckboxes');
+      if (eqBtn && cuBtn) {
+        eqBtn.className = state.splitMode === 'equal' ? 'px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#c96b32] text-white transition' : 'px-2 py-0.5 rounded-md text-[10px] font-bold text-[var(--text-muted)] hover:text-white transition';
+        cuBtn.className = state.splitMode === 'custom' ? 'px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#c96b32] text-white transition' : 'px-2 py-0.5 rounded-md text-[10px] font-bold text-[var(--text-muted)] hover:text-white transition';
+      }
+      if (container) {
+        container.className = state.splitMode === 'custom'
+          ? 'grid grid-cols-1 sm:grid-cols-2 gap-1.5 p-2 bg-[var(--bg)] rounded-xl border border-[var(--border)] max-h-48 overflow-y-auto custom-scroll'
+          : 'grid grid-cols-2 sm:grid-cols-3 gap-1.5 p-2 bg-[var(--bg)] rounded-xl border border-[var(--border)] max-h-44 overflow-y-auto custom-scroll';
+        container.querySelectorAll('.custom-split-inp').forEach(function(inp) {
+          inp.classList.toggle('hidden', state.splitMode !== 'custom');
+        });
+      }
+      if (sumRow) sumRow.classList.toggle('hidden', state.splitMode !== 'custom');
+      if (state.splitMode === 'custom') {
+        var hasAnyVal = Object.keys(state.customSplits || {}).some(function(k){ return state.customSplits[k] > 0; });
+        if (!hasAnyVal) equalizeCustomSplits();
+        else updateCustomSplitSummary();
+      }
+    }
+
+    function equalizeCustomSplits() {
+      var total = parseFloat($('addBillAmount').value) || 0;
+      var members = Array.from(state.splitCheckboxes);
+      var each = members.length ? Math.round((total / members.length) * 100) / 100 : 0;
+      state.customSplits = {};
+      var container = $('addBillMembersCheckboxes');
+      if (container) {
+        container.querySelectorAll('.custom-split-inp').forEach(function(inp) {
+          var key = inp.getAttribute('data-custom-user');
+          var val = state.splitCheckboxes.has(key) ? each : 0;
+          state.customSplits[key] = val;
+          inp.value = val ? String(val) : '';
+        });
+      }
+      updateCustomSplitSummary();
+    }
+
+    function onBillAmountInput() {
+      if (state.splitMode === 'custom') updateCustomSplitSummary();
+    }
+
+    function onCustomSplitInput(usernameKey, rawVal) {
+      var val = Math.max(0, parseFloat(rawVal) || 0);
+      state.customSplits[usernameKey] = val;
+      var container = $('addBillMembersCheckboxes');
+      if (container && val > 0 && !state.splitCheckboxes.has(usernameKey)) {
+        state.splitCheckboxes.add(usernameKey);
+        var cb = container.querySelector('input[type="checkbox"][value="' + usernameKey + '"], input[type="checkbox"]');
+        Array.from(container.querySelectorAll('input[type="checkbox"]')).forEach(function(c){
+          if (c.value.toLowerCase() === usernameKey) c.checked = true;
+        });
+      }
+      updateCustomSplitSummary();
+    }
+
+    function updateCustomSplitSummary() {
+      var total = parseFloat($('addBillAmount').value) || 0;
+      var assigned = 0;
+      state.splitCheckboxes.forEach(function(k) {
+        assigned += Math.max(0, parseFloat(state.customSplits[k]) || 0);
+      });
+      assigned = Math.round(assigned * 100) / 100;
+      var diff = Math.round((total - assigned) * 100) / 100;
+      var el = $('customSplitAssignedText');
+      if (el) {
+        var col = Math.abs(diff) <= 1 ? 'text-emerald-400' : 'text-amber-400';
+        el.className = 'font-semibold ' + col;
+        el.textContent = 'Assigned: ₹' + assigned.toLocaleString() + ' / ₹' + total.toLocaleString() + (Math.abs(diff) <= 1 ? ' ✓' : (diff > 0 ? (' (₹' + diff + ' left)') : (' (+₹' + Math.abs(diff) + ' over)')));
+      }
+    }
+
+    function shareTripWhatsApp() {
+      if (!state.tripData) return;
+      var d = state.tripData;
+      var name = d.folderName || state.curTripName || 'TripSplit';
+      var list = (state.mutualSettlementEnabled && d.mutualSuggestions) ? d.mutualSuggestions : (d.suggestions || []);
+      var remDue = (state.mutualSettlementEnabled && typeof d.mutualRemainingDue === 'number') ? d.mutualRemainingDue : (d.remainingDue || 0);
+      var lines = [];
+      lines.push('*🧾 ' + name + ' — TripSplit Summary*');
+      lines.push('Total Expenses: *₹' + (d.totalExpenses || 0).toLocaleString() + '*');
+      lines.push('Remaining Due: *₹' + remDue.toLocaleString() + '*');
+      lines.push('');
+      if (Array.isArray(d.membersSummary) && d.membersSummary.length) {
+        lines.push('*👥 Friends Balance:*');
+        d.membersSummary.forEach(function(m) {
+          var badge = m.status === 'gets' ? ('Gets ₹' + m.amount) : (m.status === 'owes' ? ('Owes ₹' + m.amount) : 'Settled ✅');
+          lines.push('• ' + m.name + ': Paid ₹' + m.totalPaid + ' · ' + badge);
+        });
+        lines.push('');
+      }
+      if (list.length) {
+        lines.push('*💸 Who Pays Whom (' + (state.mutualSettlementEnabled ? 'Mutual Offset' : 'Direct 1-by-1') + '):*');
+        list.forEach(function(s) {
+          var fromU = state.users.find(function(u){ return u.username.toLowerCase() === (s.fromUser || '').toLowerCase(); });
+          var fromName = fromU ? fromU.name : s.fromUser;
+          var toName = s.payeeName || s.toUser;
+          var upi = s.payeeUpi ? (' (UPI: ' + s.payeeUpi + ')') : '';
+          lines.push('• ' + fromName + ' → ' + toName + ': *₹' + Math.round(s.amount || 0).toLocaleString() + '*' + upi);
+        });
+      } else {
+        lines.push('✅ *All trip dues are completely settled!*');
+      }
+      lines.push('');
+      lines.push('🔗 Open Trip: ' + window.location.href);
+      var msg = lines.join('\n');
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(msg).catch(function(){});
+      }
+      toast('Summary copied & opening WhatsApp!', 'success', 3500);
+      window.open('https://wa.me/?text=' + encodeURIComponent(msg), '_blank', 'noopener');
     }
 
     function openEditBillModal(billId) {
@@ -2109,10 +2248,25 @@
       state.splitCheckboxes.clear();
       var container = $('addBillMembersCheckboxes');
       Array.from(container.querySelectorAll('input[type="checkbox"]')).forEach(function(cb) {
-        var checked = splitSet.has(String(cb.value).toLowerCase());
+        var key = String(cb.value).toLowerCase();
+        var checked = splitSet.has(key);
         cb.checked = checked;
-        if (checked) state.splitCheckboxes.add(cb.value);
+        if (checked) state.splitCheckboxes.add(key);
       });
+
+      if (b.splitMode === 'custom' && b.customSplits) {
+        state.customSplits = {};
+        Object.keys(b.customSplits).forEach(function(k) {
+          state.customSplits[k.toLowerCase()] = parseFloat(b.customSplits[k]) || 0;
+        });
+        container.querySelectorAll('.custom-split-inp').forEach(function(inp) {
+          var key = inp.getAttribute('data-custom-user');
+          inp.value = state.customSplits[key] !== undefined ? String(state.customSplits[key]) : '';
+        });
+        setBillSplitMode('custom');
+      } else {
+        setBillSplitMode('equal');
+      }
 
       if (b.receiptImage) {
         state.uploadedReceiptBase64 = b.receiptImage;
@@ -2152,10 +2306,12 @@
       var cbs = $('addBillMembersCheckboxes').querySelectorAll('input[type="checkbox"]');
       var allChecked = Array.from(cbs).every(cb => cb.checked);
       cbs.forEach(function(cb) {
+        var key = String(cb.value).toLowerCase();
         cb.checked = !allChecked;
-        if (!allChecked) state.splitCheckboxes.add(cb.value);
-        else state.splitCheckboxes.delete(cb.value);
+        if (!allChecked) state.splitCheckboxes.add(key);
+        else state.splitCheckboxes.delete(key);
       });
+      if (state.splitMode === 'custom') updateCustomSplitSummary();
     }
 
     function handleReceiptSelected(e) {
@@ -2222,6 +2378,20 @@
       var members = Array.from(state.splitCheckboxes);
       if (!members.length) return toast('Select at least one member to split with', 'warning');
 
+      var customMap = null;
+      if (state.splitMode === 'custom') {
+        customMap = {};
+        var assignedSum = 0;
+        members.forEach(function(m) {
+          var v = Math.max(0, parseFloat(state.customSplits[m]) || 0);
+          customMap[m] = v;
+          assignedSum += v;
+        });
+        if (Math.abs(assignedSum - amount) > 1.5) {
+          return toast('Custom shares (₹' + Math.round(assignedSum) + ') must match Total Bill (₹' + Math.round(amount) + ')', 'warning');
+        }
+      }
+
       var isEdit = !!state.editingBillId;
       var btn = $('saveNewBillBtn');
       btn.disabled = true;
@@ -2233,6 +2403,8 @@
           title: title,
           amount: amount,
           splitMembers: members,
+          splitMode: state.splitMode || 'equal',
+          customSplits: customMap,
           receiptImage: state.uploadedReceiptBase64 || null
         };
         if (isEdit) payload.billId = state.editingBillId;

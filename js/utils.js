@@ -118,6 +118,87 @@ function updateThemeIcon() {
   }
 }
 
+// Zero-dependency Standard Store ZIP Builder (CRC32 + Central Directory) for multi-select ZIP download
+function buildZipBlob(entries) {
+  var crcTable = buildZipBlob._crc || (buildZipBlob._crc = (function() {
+    var t = new Uint32Array(256);
+    for (var i = 0; i < 256; i++) {
+      var c = i;
+      for (var k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      t[i] = c >>> 0;
+    }
+    return t;
+  })());
+  function crc32(bytes) {
+    var c = 0xffffffff;
+    for (var i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+  var enc = new TextEncoder();
+  var parts = [];
+  var central = [];
+  var offset = 0;
+
+  entries.forEach(function(item) {
+    var nameBytes = enc.encode(item.name || 'file');
+    var data = item.data instanceof Uint8Array ? item.data : new Uint8Array(item.data || 0);
+    var crc = crc32(data);
+    var lh = new ArrayBuffer(30 + nameBytes.length);
+    var dv = new DataView(lh);
+    dv.setUint32(0, 0x04034b50, true);
+    dv.setUint16(4, 20, true);
+    dv.setUint16(6, 0x0800, true); // UTF-8 filename flag
+    dv.setUint16(8, 0, true);      // STORE method
+    dv.setUint16(10, 0, true);
+    dv.setUint16(12, 0x5421, true);
+    dv.setUint32(14, crc, true);
+    dv.setUint32(18, data.length, true);
+    dv.setUint32(22, data.length, true);
+    dv.setUint16(26, nameBytes.length, true);
+    dv.setUint16(28, 0, true);
+    new Uint8Array(lh, 30).set(nameBytes);
+    parts.push(new Uint8Array(lh), data);
+
+    var cd = new ArrayBuffer(46 + nameBytes.length);
+    var cv = new DataView(cd);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0x5421, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, data.length, true);
+    cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    new Uint8Array(cd, 46).set(nameBytes);
+    central.push(new Uint8Array(cd));
+
+    offset += 30 + nameBytes.length + data.length;
+  });
+
+  var cdSize = central.reduce(function(a, c) { return a + c.length; }, 0);
+  var eocd = new ArrayBuffer(22);
+  var ev = new DataView(eocd);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  return new Blob(parts.concat(central, [new Uint8Array(eocd)]), { type: 'application/zip' });
+}
+
 function initTheme() {
   var t = localStorage.getItem('td_theme') || (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
   document.documentElement.setAttribute('data-theme', t);

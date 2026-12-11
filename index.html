@@ -220,6 +220,7 @@
         <button class="btn-ghost sm" onclick="selectFilesOnly()" title="Select only files, keep folders safe"><i class="fas fa-file"></i> Files Only</button>
         <button class="btn-ghost sm" onclick="selectDuplicatesOfSelected()" title="Also select duplicate folders (same name) of currently selected folders"><i class="fas fa-clone"></i> +Dupes</button>
         <button class="btn-ghost sm" onclick="showCopyDialog(Array.from(S.selectedFiles))"><i class="fas fa-copy"></i> Copy</button>
+        <button class="btn-primary sm" id="msZipBtn" onclick="downloadSelectedAsZip()" title="Download selected files/folders as a single ZIP archive"><i class="fas fa-file-zipper"></i> ZIP</button>
         <button class="btn-ghost sm" onclick="clearFileSelection()"><i class="fas fa-times"></i> Clear</button>
         <button class="btn-danger sm" onclick="deleteSelectedFiles()" title="Move selected to Recycle Bin"><i class="fas fa-trash-alt"></i> To Trash</button>
         <button class="btn-danger sm" id="msPermanentDeleteBtn" onclick="permanentDeleteSelectedFiles()" style="background:#ff453a;border-color:#ff453a" title="Permanently delete from Google Drive"><i class="fas fa-trash-can"></i> Permanent Delete</button>

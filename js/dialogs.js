@@ -2271,9 +2271,18 @@ async function openMedia(fileLocalId) {
   ov.className = 'media-ov';
 
   var _useCloudStreamForCurrent = false;
+  var _slideshowTimer = null;
+  var _isSlideshow = false;
+  var _videoStallTimer = null;
+
+  function clearMediaTimers() {
+    if (_slideshowTimer) { clearInterval(_slideshowTimer); _slideshowTimer = null; }
+    if (_videoStallTimer) { clearTimeout(_videoStallTimer); _videoStallTimer = null; }
+  }
 
   function renderCurrentFile(index) {
     if (index < 0 || index >= allContextFiles.length) return;
+    if (_videoStallTimer) { clearTimeout(_videoStallTimer); _videoStallTimer = null; }
     curIdx = index;
     var curFile = allContextFiles[curIdx];
 
@@ -2284,10 +2293,15 @@ async function openMedia(fileLocalId) {
     var dlUrl = getFileDownloadUrl(curFile.googleFileId, driveId, false);
     var gPreviewUrl = 'https://drive.google.com/file/d/' + encodeURIComponent(curFile.googleFileId) + '/preview';
     var cfg = ftCfg(curFile.name, curFile.mimeType);
-    var isHeic = /\.(heic|heif)$/i.test(curFile.name) || (curFile.mimeType && curFile.mimeType.toLowerCase().includes('heic'));
+    var isHeic = /\.(heic|heif|raw|dng|cr2|nef|arw|orf|sr2|tiff?)$/i.test(curFile.name) || (curFile.mimeType && (curFile.mimeType.toLowerCase().includes('heic') || curFile.mimeType.toLowerCase().includes('heif')));
     var isPdf = /\.pdf$/i.test(curFile.name) || (curFile.mimeType && curFile.mimeType.toLowerCase().includes('pdf'));
     var isDoc = cfg.cat === 'doc' || /\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|txt|csv|rtf|json|html|xml|log|md|py|js|css)$/i.test(curFile.name);
     var displayImgUrl = isHeic ? (mediaUrl + '&thumb=1&sz=s2048') : mediaUrl;
+
+    if (cfg.cat !== 'image' && _isSlideshow) {
+      _isSlideshow = false;
+      if (_slideshowTimer) { clearInterval(_slideshowTimer); _slideshowTimer = null; }
+    }
 
     // Preload adjacent images for zero-delay next/prev cycling
     [-1, 1].forEach(function(offset) {
@@ -2298,7 +2312,7 @@ async function openMedia(fileLocalId) {
         if (adjCfg.cat === 'image') {
           var adjDId = adjF.driveId || _driveId || '';
           var adjUrl = getFileDownloadUrl(adjF.googleFileId, adjDId, true);
-          var isAdjHeic = /\.(heic|heif)$/i.test(adjF.name) || (adjF.mimeType && adjF.mimeType.toLowerCase().includes('heic'));
+          var isAdjHeic = /\.(heic|heif|raw|dng|cr2|nef|arw|orf|sr2|tiff?)$/i.test(adjF.name) || (adjF.mimeType && adjF.mimeType.toLowerCase().includes('heic'));
           var pSrc = isAdjHeic ? (adjUrl + '&thumb=1&sz=s2048') : adjUrl;
           var pImg = new Image();
           pImg.src = pSrc;
@@ -2314,21 +2328,35 @@ async function openMedia(fileLocalId) {
     var prevBtnHtml = allContextFiles.length > 1 ? '<button class="media-nav-btn media-prev" title="Previous File (Left Arrow)" style="' + (curIdx <= 0 ? 'display:none;' : '') + '" onclick="window._mediaNavPrev()"><i class="fas fa-chevron-left"></i></button>' : '';
     var nextBtnHtml = allContextFiles.length > 1 ? '<button class="media-nav-btn media-next" title="Next File (Right Arrow)" style="' + (curIdx >= allContextFiles.length - 1 ? 'display:none;' : '') + '" onclick="window._mediaNavNext()"><i class="fas fa-chevron-right"></i></button>' : '';
 
+    var imgFilesCount = allContextFiles.filter(function(x) { return ftCfg(x.name, x.mimeType).cat === 'image'; }).length;
+    var slideshowBtnHtml = (cfg.cat === 'image' && imgFilesCount >= 2)
+      ? '<button class="btn-ghost xs" id="mediaSlideshowBtn" onclick="window._toggleSlideshow()" style="color:' + (_isSlideshow ? '#30d158' : '#ffd60a') + ';border:1px solid ' + (_isSlideshow ? 'rgba(48,209,88,0.4)' : 'rgba(255,214,10,0.35)') + ';border-radius:20px;padding:3px 10px;font-size:0.75rem;cursor:pointer;display:inline-flex;align-items:center;gap:5px" title="Auto-play photo slideshow (3.5s)">' +
+        (_isSlideshow ? '<i class="fas fa-pause"></i> Pause (3.5s)' : '<i class="fas fa-play"></i> Slideshow') +
+        '</button>'
+      : '';
+
     var streamToggleBtnHtml = '';
     if (cfg.cat === 'video') {
       streamToggleBtnHtml = '<button class="btn-ghost xs" id="mediaFastStreamBtn" onclick="window._toggleFastStream()" style="color:#00e5ff;border:1px solid rgba(0,229,255,0.35);border-radius:20px;padding:3px 10px;font-size:0.75rem;cursor:pointer;display:inline-flex;align-items:center;gap:5px" title="Switch between Direct Stream and Google Cloud Player">' +
-        (_useCloudStreamForCurrent ? '<i class="fas fa-bolt" style="color:#ffd60a"></i> Cloud Player' : '<i class="fas fa-bolt"></i> Fast Stream') +
+        (_useCloudStreamForCurrent ? '<i class="fas fa-film" style="color:#ffd60a"></i> Direct Stream' : '<i class="fas fa-bolt"></i> Cloud Player') +
         '</button>';
     }
 
     var bodyContent = '';
     if (cfg.cat === 'image') {
-      bodyContent = '<img class="media-img" src="' + displayImgUrl + '" alt="' + esc(curFile.name) + '" data-fallback="' + mediaUrl + '" onload="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" onerror="if(this.src!==this.dataset.fallback&&!this.dataset.triedFallback){this.dataset.triedFallback=\'1\';this.src=this.dataset.fallback;}else{var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';}" oncontextmenu="' + (!canDownload ? 'return false;' : '') + '">';
+      var imgFallback2 = isHeic ? (mediaUrl + '&thumb=1&sz=s1200') : (mediaUrl + '&thumb=1&sz=s2048');
+      bodyContent = '<img class="media-img" id="mediaMainImg" src="' + displayImgUrl + '" alt="' + esc(curFile.name) + '" data-fb1="' + imgFallback2 + '" data-fb2="' + mediaUrl + '" onload="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" onerror="window._handleImgError(this)" oncontextmenu="' + (!canDownload ? 'return false;' : '') + '">' +
+        '<div id="imgErrorFallback" style="display:none;text-align:center;padding:2rem;background:rgba(255,255,255,0.04);border:1px solid var(--border);border-radius:14px;max-width:420px">' +
+        '<i class="fas fa-image" style="font-size:2.5rem;color:#ff9f0a;margin-bottom:.75rem"></i>' +
+        '<div style="font-weight:700;color:var(--text1);margin-bottom:.4rem">' + esc(curFile.name) + '</div>' +
+        '<p style="font-size:.78rem;color:var(--text3);margin-bottom:1rem">Preview is still generating or format needs local viewer.</p>' +
+        (canDownload ? '<a href="' + dlUrl + '" class="btn-primary sm" download><i class="fas fa-download mr-1"></i> Download Photo</a>' : '') +
+        '</div>';
     } else if (cfg.cat === 'video') {
       if (_useCloudStreamForCurrent) {
         bodyContent = '<div class="media-video-container" style="position:relative;width:100%;max-width:1000px;display:flex;flex-direction:column;align-items:center;justify-content:center">' +
-          '<div style="width:100%;height:72vh;border-radius:12px;overflow:hidden;background:#000">' +
-          '<iframe id="mediaIframePlayer" src="' + gPreviewUrl + '" onload="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" style="width:100%;height:100%;border:none" allow="autoplay; encrypted-media" allowfullscreen></iframe>' +
+          '<div id="cloudPlayerFrameWrap" style="width:100%;height:72vh;border-radius:12px;overflow:hidden;background:#000;display:flex;align-items:center;justify-content:center">' +
+          '<span style="color:var(--text3);font-size:0.82rem"><i class="fas fa-circle-notch fa-spin mr-1"></i> Preparing Google Cloud Player access…</span>' +
           '</div>' +
           '<div style="margin-top:10px;font-size:0.75rem;color:var(--text3);display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center">' +
           '<span>Preview issue?</span> <button onclick="window._toggleFastStream()" class="btn-ghost xs" style="color:#00e5ff"><i class="fas fa-play mr-1"></i> Switch to Direct Video Stream</button>' +
@@ -2336,15 +2364,18 @@ async function openMedia(fileLocalId) {
           '</div></div>';
       } else {
         bodyContent = '<div class="media-video-container" style="position:relative;width:100%;max-width:1000px;display:flex;flex-direction:column;align-items:center;justify-content:center">' +
-          '<video id="mediaVideoPlayer" class="media-vid" src="' + mediaUrl + '" controls ' + noDlAttrs + ' autoplay playsinline ' +
+          '<video id="mediaVideoPlayer" class="media-vid" src="' + mediaUrl + '" controls ' + noDlAttrs + ' autoplay playsinline preload="metadata" ' +
+          'onloadedmetadata="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" ' +
           'onloadeddata="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" ' +
+          'oncanplay="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" ' +
+          'onplaying="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" ' +
           'onerror="window._handleVideoError()"></video>' +
           '<div id="videoErrorFallback" style="display:none;margin-top:12px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:12px;padding:14px 20px;text-align:center;max-width:500px">' +
-          '<div style="font-size:0.86rem;color:var(--text1);font-weight:600;margin-bottom:6px"><i class="fas fa-circle-info" style="color:#ffd60a;margin-right:6px"></i>Video codec not supported by this browser</div>' +
-          '<p style="font-size:0.78rem;color:var(--text3);margin-bottom:12px">This video uses a high-efficiency format (.MOV / HEVC) that your browser cannot decode natively. You can download the video or try Google Preview.</p>' +
+          '<div style="font-size:0.86rem;color:var(--text1);font-weight:600;margin-bottom:6px"><i class="fas fa-circle-info" style="color:#ffd60a;margin-right:6px"></i>Video slow or codec unsupported (.MOV / HEVC)</div>' +
+          '<p style="font-size:0.78rem;color:var(--text3);margin-bottom:12px">Desktop Chrome may not decode iPhone HEVC (.MOV) natively. Switch to Google Cloud Player (transcodes automatically) or download.</p>' +
           '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">' +
-          (canDownload ? '<a href="' + dlUrl + '" class="btn-primary sm" download><i class="fas fa-download mr-1"></i> Download Video</a>' : '') +
-          '<a href="' + gPreviewUrl + '" target="_blank" rel="noopener" class="btn-ghost sm" style="color:#00e5ff"><i class="fas fa-arrow-up-right-from-square mr-1"></i> Google Preview</a>' +
+          '<button onclick="window._toggleFastStream()" class="btn-primary sm" style="background:linear-gradient(135deg,#00a6fb,#0077b6)"><i class="fas fa-bolt mr-1"></i> Switch to Cloud Player</button>' +
+          (canDownload ? '<a href="' + dlUrl + '" class="btn-ghost sm" download><i class="fas fa-download mr-1"></i> Download Video</a>' : '') +
           '</div>' +
           '</div>' +
           '<div style="margin-top:8px;font-size:0.75rem;color:var(--text3);display:flex;align-items:center;gap:6px">' +
@@ -2353,7 +2384,7 @@ async function openMedia(fileLocalId) {
           '</div>';
       }
     } else if (cfg.cat === 'audio') {
-      bodyContent = '<audio src="' + mediaUrl + '" controls ' + noDlAttrs + ' autoplay onloadeddata="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" style="width:80%;max-width:500px"></audio>';
+      bodyContent = '<audio src="' + mediaUrl + '" controls ' + noDlAttrs + ' autoplay onloadedmetadata="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" onloadeddata="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" style="width:80%;max-width:500px"></audio>';
     } else if (isDoc) {
       if (isPdf) {
         bodyContent = '<div class="media-doc-container" style="width:100%;max-width:1050px;height:82vh;display:flex;align-items:center;justify-content:center;position:relative">' +
@@ -2361,7 +2392,7 @@ async function openMedia(fileLocalId) {
           '</div>';
       } else {
         bodyContent = '<div class="media-doc-container" style="width:100%;max-width:1050px;height:82vh;display:flex;align-items:center;justify-content:center;position:relative">' +
-          '<iframe src="' + gPreviewUrl + '" onload="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" style="width:100%;height:100%;border:none;border-radius:12px;background:#18181b;box-shadow:0 12px 40px rgba(0,0,0,0.6)" allow="autoplay" allowfullscreen></iframe>' +
+          '<div id="cloudPlayerFrameWrap" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#18181b;border-radius:12px"></div>' +
           '</div>';
       }
     } else {
@@ -2378,17 +2409,18 @@ async function openMedia(fileLocalId) {
     ov.innerHTML = '<div class="media-hd">' +
       '<div class="media-title">' +
       '<i class="fas ' + cfg.icon + '" style="color:' + cfg.col + '"></i> ' +
-      '<span class="truncate" style="max-width:calc(100vw - 320px)">' + esc(curFile.name) + '</span>' +
+      '<span class="truncate" style="max-width:calc(100vw - 340px)">' + esc(curFile.name) + '</span>' +
       counterHtml +
       '</div>' +
       '<div style="display:flex;gap:.5rem;align-items:center">' +
+      slideshowBtnHtml +
       streamToggleBtnHtml +
       dlBtnHtml +
       '<button class="icon-btn" onclick="window._closeMediaOverlay()"><i class="fas fa-times"></i></button>' +
       '</div></div>' +
       '<div class="media-body" style="position:relative">' +
       prevBtnHtml +
-      '<div id="mediaLoadingSpinner" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;z-index:10;transition:opacity 0.2s">' +
+      '<div id="mediaLoadingSpinner" style="' + (cfg.cat === 'other' ? 'display:none;' : 'display:flex;') + 'position:absolute;inset:0;align-items:center;justify-content:center;pointer-events:none;z-index:10;transition:opacity 0.2s">' +
       '<div style="background:rgba(0,0,0,0.65);border:1px solid rgba(255,255,255,0.12);padding:10px 16px;border-radius:30px;display:flex;align-items:center;gap:8px;backdrop-filter:blur(8px)">' +
       '<i class="fas fa-circle-notch fa-spin" style="color:var(--primary);font-size:1rem"></i>' +
       '<span style="font-size:0.78rem;color:var(--text2);font-weight:600">Loading…</span>' +
@@ -2396,7 +2428,79 @@ async function openMedia(fileLocalId) {
       bodyContent +
       nextBtnHtml +
       '</div>';
+
+    // If loading Google Cloud Player (video) or external Google Doc preview, ensure public reader access first so Google never shows "You need access"!
+    if ((cfg.cat === 'video' && _useCloudStreamForCurrent) || (isDoc && !isPdf)) {
+      var wrap = document.getElementById('cloudPlayerFrameWrap');
+      var injectFrame = function() {
+        if (!document.body.contains(ov) || !wrap || !wrap.isConnected) return;
+        wrap.innerHTML = '<iframe id="mediaIframePlayer" src="' + gPreviewUrl + '" onload="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" style="width:100%;height:100%;border:none;border-radius:12px" allow="autoplay; encrypted-media" allowfullscreen></iframe>';
+      };
+      if (typeof apiMakeFilePublic === 'function') {
+        apiMakeFilePublic(curFile.googleFileId, driveId).then(injectFrame).catch(injectFrame);
+      } else {
+        injectFrame();
+      }
+    }
+
+    // Video safety timeout: never leave #mediaLoadingSpinner blocking controls if HEVC/.MOV takes >5.5s
+    if (cfg.cat === 'video' && !_useCloudStreamForCurrent) {
+      _videoStallTimer = setTimeout(function() {
+        var s = document.getElementById('mediaLoadingSpinner');
+        var v = document.getElementById('mediaVideoPlayer');
+        if (s && s.style.display !== 'none') {
+          s.style.display = 'none';
+          if (v && v.readyState < 2) {
+            var fb = document.getElementById('videoErrorFallback');
+            if (fb) fb.style.display = 'block';
+          }
+        }
+      }, 5500);
+    }
   }
+
+  window._handleImgError = function(img) {
+    var step = parseInt(img.dataset.errStep || '0', 10);
+    if (step === 0 && img.dataset.fb1 && img.src !== img.dataset.fb1) {
+      img.dataset.errStep = '1';
+      img.src = img.dataset.fb1;
+      return;
+    }
+    if (step <= 1 && img.dataset.fb2 && img.src !== img.dataset.fb2 && !/\.(heic|heif|raw|dng|cr2|nef|arw|orf|sr2)$/i.test(img.alt || '')) {
+      img.dataset.errStep = '2';
+      img.src = img.dataset.fb2;
+      return;
+    }
+    var s = document.getElementById('mediaLoadingSpinner');
+    if (s) s.style.display = 'none';
+    img.style.display = 'none';
+    var fb = document.getElementById('imgErrorFallback');
+    if (fb) fb.style.display = 'block';
+  };
+
+  window._toggleSlideshow = function() {
+    _isSlideshow = !_isSlideshow;
+    if (_slideshowTimer) { clearInterval(_slideshowTimer); _slideshowTimer = null; }
+    if (_isSlideshow) {
+      _slideshowTimer = setInterval(function() {
+        if (!document.body.contains(ov)) { clearMediaTimers(); return; }
+        var start = curIdx;
+        for (var step = 1; step <= allContextFiles.length; step++) {
+          var cand = (start + step) % allContextFiles.length;
+          if (ftCfg(allContextFiles[cand].name, allContextFiles[cand].mimeType).cat === 'image') {
+            renderCurrentFile(cand);
+            return;
+          }
+        }
+      }, 3500);
+    }
+    var btn = document.getElementById('mediaSlideshowBtn');
+    if (btn) {
+      btn.style.color = _isSlideshow ? '#30d158' : '#ffd60a';
+      btn.style.borderColor = _isSlideshow ? 'rgba(48,209,88,0.4)' : 'rgba(255,214,10,0.35)';
+      btn.innerHTML = _isSlideshow ? '<i class="fas fa-pause"></i> Pause (3.5s)' : '<i class="fas fa-play"></i> Slideshow';
+    }
+  };
 
   window._toggleFastStream = function() {
     _useCloudStreamForCurrent = !_useCloudStreamForCurrent;
@@ -2430,6 +2534,8 @@ async function openMedia(fileLocalId) {
     }
   };
   window._closeMediaOverlay = function() {
+    clearMediaTimers();
+    _isSlideshow = false;
     window.removeEventListener('keydown', handleMediaKey);
     ov.remove();
   };

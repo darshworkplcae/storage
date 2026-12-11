@@ -481,11 +481,13 @@
     await loadRawFolderData(_rawCurrentDriveId, _rawCurrentFolderId, _rawNextPageToken);
   };
 
-  window._openRawPreview = function (fileId, fileName, mimeType, driveId) {
+  window._openRawPreview = function (fileId, fileName, mimeType, driveId, useCloud) {
     var activeDriveId = driveId || _rawCurrentDriveId || (typeof S !== 'undefined' && S.curDriveId) || (typeof S !== 'undefined' && S.db && S.db.drives && S.db.drives[0] ? S.db.drives[0].id : '');
     var dlUrl = getRawDownloadUrl(fileId, activeDriveId, fileName, false);
     var mediaUrl = getRawDownloadUrl(fileId, activeDriveId, fileName, true);
+    var gPreviewUrl = 'https://drive.google.com/file/d/' + encodeURIComponent(fileId) + '/preview';
     var cfg = (typeof ftCfg === 'function') ? ftCfg(fileName, mimeType) : { icon: 'fa-file', col: '#9ca3af', cat: 'file' };
+    var isRawImg = /\.(heic|heif|raw|dng|cr2|nef|arw|orf|sr2|tiff?)$/i.test(fileName || '') || (mimeType && (mimeType.toLowerCase().includes('heic') || mimeType.toLowerCase().includes('heif')));
 
     var existingOv = document.querySelector('.media-ov');
     if (existingOv) existingOv.remove();
@@ -495,20 +497,57 @@
 
     var bodyHtml = '';
     if (cfg.cat === 'image') {
-      bodyHtml = `<img class="media-img" src="${mediaUrl}" alt="${_esc(fileName)}" onload="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';">`;
-    } else if (cfg.cat === 'video') {
+      var primaryImg = isRawImg ? (getRawThumbUrl(fileId, activeDriveId) + '&sz=s2048') : mediaUrl;
+      var fbImg1 = getRawThumbUrl(fileId, activeDriveId) + '&sz=s1200';
       bodyHtml = `
-        <div class="media-video-container" style="position:relative;width:100%;max-width:1000px;display:flex;flex-direction:column;align-items:center;justify-content:center">
-          <video id="rawVideoPlayer" class="media-vid" src="${mediaUrl}" controls autoplay playsinline onloadeddata="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';" onerror="var fb=document.getElementById('rawVidFallback');if(fb)fb.style.display='block';var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';"></video>
-          <div id="rawVidFallback" style="display:none;margin-top:12px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:12px;padding:14px 20px;text-align:center;max-width:480px">
-            <div style="font-size:0.86rem;color:var(--text1);font-weight:600;margin-bottom:6px"><i class="fas fa-circle-info" style="color:#ffd60a;margin-right:6px"></i>Video codec not supported natively</div>
-            <p style="font-size:0.78rem;color:var(--text3);margin-bottom:12px">This video uses a format (.MOV / HEVC) not natively decoded by this browser. Download it directly to play in VLC or local player.</p>
-            <a href="${dlUrl}" class="btn-primary sm" download="${_esc(fileName)}"><i class="fas fa-download mr-1"></i> Download Video</a>
-          </div>
+        <img class="media-img" src="${primaryImg}" alt="${_esc(fileName)}"
+          onload="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';"
+          onerror="var st=parseInt(this.dataset.st||'0',10);if(st===0&&this.src!=='${fbImg1}'){this.dataset.st='1';this.src='${fbImg1}';}else if(st<=1&&!${isRawImg}&&this.src!=='${mediaUrl}'){this.dataset.st='2';this.src='${mediaUrl}';}else{var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';this.style.display='none';var fb=document.getElementById('rawImgFallback');if(fb)fb.style.display='block';}">
+        <div id="rawImgFallback" style="display:none;text-align:center;padding:2rem;background:rgba(255,255,255,0.04);border:1px solid var(--border);border-radius:14px;max-width:420px">
+          <i class="fas fa-image" style="font-size:2.5rem;color:#ff9f0a;margin-bottom:.75rem"></i>
+          <div style="font-weight:700;color:var(--text1);margin-bottom:.4rem">${_esc(fileName)}</div>
+          <p style="font-size:.78rem;color:var(--text3);margin-bottom:1rem">Preview unavailable in browser for this format.</p>
+          <a href="${dlUrl}" class="btn-primary sm" download="${_esc(fileName)}"><i class="fas fa-download mr-1"></i> Download Photo</a>
         </div>
       `;
+    } else if (cfg.cat === 'video') {
+      if (useCloud) {
+        bodyHtml = `
+          <div class="media-video-container" style="position:relative;width:100%;max-width:1000px;display:flex;flex-direction:column;align-items:center;justify-content:center">
+            <div id="rawCloudFrameWrap" style="width:100%;height:72vh;border-radius:12px;overflow:hidden;background:#000;display:flex;align-items:center;justify-content:center">
+              <span style="color:var(--text3);font-size:0.82rem"><i class="fas fa-circle-notch fa-spin mr-1"></i> Preparing Google Cloud Player access…</span>
+            </div>
+            <div style="margin-top:10px;font-size:0.75rem;color:var(--text3);display:flex;gap:10px;align-items:center">
+              <button class="btn-ghost xs" style="color:#00e5ff" onclick="window._openRawPreview('${_esc(fileId)}','${_esc(fileName)}','${_esc(mimeType)}','${_esc(activeDriveId)}',false)"><i class="fas fa-play mr-1"></i> Switch to Direct Stream</button>
+              <a href="${dlUrl}" class="btn-ghost xs" download="${_esc(fileName)}"><i class="fas fa-download mr-1"></i> Download Video</a>
+            </div>
+          </div>
+        `;
+      } else {
+        bodyHtml = `
+          <div class="media-video-container" style="position:relative;width:100%;max-width:1000px;display:flex;flex-direction:column;align-items:center;justify-content:center">
+            <video id="rawVideoPlayer" class="media-vid" src="${mediaUrl}" controls autoplay playsinline preload="metadata"
+              onloadedmetadata="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';"
+              onloadeddata="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';"
+              oncanplay="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';"
+              onplaying="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';"
+              onerror="var fb=document.getElementById('rawVidFallback');if(fb)fb.style.display='block';var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';"></video>
+            <div id="rawVidFallback" style="display:none;margin-top:12px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:12px;padding:14px 20px;text-align:center;max-width:500px">
+              <div style="font-size:0.86rem;color:var(--text1);font-weight:600;margin-bottom:6px"><i class="fas fa-circle-info" style="color:#ffd60a;margin-right:6px"></i>Video slow or codec unsupported (.MOV / HEVC)</div>
+              <p style="font-size:0.78rem;color:var(--text3);margin-bottom:12px">Try Google Cloud Player (auto-transcodes iPhone HEVC .MOV) or download the video directly.</p>
+              <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+                <button class="btn-primary sm" style="background:linear-gradient(135deg,#00a6fb,#0077b6)" onclick="window._openRawPreview('${_esc(fileId)}','${_esc(fileName)}','${_esc(mimeType)}','${_esc(activeDriveId)}',true)"><i class="fas fa-bolt mr-1"></i> Switch to Cloud Player</button>
+                <a href="${dlUrl}" class="btn-ghost sm" download="${_esc(fileName)}"><i class="fas fa-download mr-1"></i> Download Video</a>
+              </div>
+            </div>
+            <div style="margin-top:8px;font-size:0.75rem;color:var(--text3)">
+              <span>Preview issue?</span> <a href="javascript:void(0)" onclick="window._openRawPreview('${_esc(fileId)}','${_esc(fileName)}','${_esc(mimeType)}','${_esc(activeDriveId)}',true)" style="color:#00e5ff;text-decoration:underline">Try Google Cloud Player</a>
+            </div>
+          </div>
+        `;
+      }
     } else if (cfg.cat === 'audio') {
-      bodyHtml = `<audio src="${mediaUrl}" controls autoplay style="width:80%;max-width:500px" onloadeddata="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';"></audio>`;
+      bodyHtml = `<audio src="${mediaUrl}" controls autoplay style="width:80%;max-width:500px" onloadedmetadata="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';" onloadeddata="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';"></audio>`;
     } else if (/\.pdf$/i.test(fileName) || (mimeType && mimeType.includes('pdf'))) {
       bodyHtml = `
         <div style="width:100%;max-width:1050px;height:82vh;display:flex;flex-direction:column">
@@ -535,15 +574,16 @@
       <div class="media-hd">
         <div class="media-title">
           <i class="fas ${cfg.icon}" style="color:${cfg.col}"></i>
-          <span class="truncate" style="max-width:calc(100vw - 160px)">${_esc(fileName)}</span>
+          <span class="truncate" style="max-width:calc(100vw - 220px)">${_esc(fileName)}</span>
         </div>
         <div style="display:flex;gap:.5rem;align-items:center">
+          ${cfg.cat === 'video' ? `<button class="btn-ghost xs" onclick="window._openRawPreview('${_esc(fileId)}','${_esc(fileName)}','${_esc(mimeType)}','${_esc(activeDriveId)}',${!useCloud})" style="color:#00e5ff;border:1px solid rgba(0,229,255,0.35);border-radius:20px;padding:3px 10px;font-size:0.75rem">${useCloud ? '<i class="fas fa-film"></i> Direct Stream' : '<i class="fas fa-bolt"></i> Cloud Player'}</button>` : ''}
           <a href="${dlUrl}" class="icon-btn" download="${_esc(fileName)}" title="Download"><i class="fas fa-download"></i></a>
           <button class="icon-btn" onclick="var m=this.closest('.media-ov');if(m)m.remove();"><i class="fas fa-times"></i></button>
         </div>
       </div>
       <div class="media-body" style="position:relative">
-        <div id="mediaLoadingSpinner" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;z-index:10">
+        <div id="mediaLoadingSpinner" style="${(cfg.cat === 'file' || (!['image','video','audio'].includes(cfg.cat) && !/\.pdf$/i.test(fileName))) ? 'display:none;' : 'display:flex;'}position:absolute;inset:0;align-items:center;justify-content:center;pointer-events:none;z-index:10">
           <div style="background:rgba(0,0,0,0.65);border:1px solid rgba(255,255,255,0.12);padding:10px 16px;border-radius:30px;display:flex;align-items:center;gap:8px;backdrop-filter:blur(8px)">
             <i class="fas fa-circle-notch fa-spin" style="color:var(--primary);font-size:1rem"></i>
             <span style="font-size:0.78rem;color:var(--text2);font-weight:600">Loading…</span>
@@ -562,5 +602,31 @@
     document.addEventListener('keydown', onKeyDown);
 
     document.body.appendChild(ov);
+
+    if (cfg.cat === 'video' && useCloud) {
+      var wrap = document.getElementById('rawCloudFrameWrap');
+      var injectFrame = function() {
+        if (!document.body.contains(ov) || !wrap || !wrap.isConnected) return;
+        wrap.innerHTML = `<iframe src="${gPreviewUrl}" onload="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';" style="width:100%;height:100%;border:none" allow="autoplay; encrypted-media" allowfullscreen></iframe>`;
+      };
+      if (typeof apiMakeFilePublic === 'function') {
+        apiMakeFilePublic(fileId, activeDriveId).then(injectFrame).catch(injectFrame);
+      } else {
+        injectFrame();
+      }
+    } else if (cfg.cat === 'video') {
+      setTimeout(function() {
+        if (!document.body.contains(ov)) return;
+        var s = document.getElementById('mediaLoadingSpinner');
+        var v = document.getElementById('rawVideoPlayer');
+        if (s && s.style.display !== 'none') {
+          s.style.display = 'none';
+          if (v && v.readyState < 2) {
+            var fb = document.getElementById('rawVidFallback');
+            if (fb) fb.style.display = 'block';
+          }
+        }
+      }, 5500);
+    }
   };
 })();

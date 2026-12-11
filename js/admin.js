@@ -1162,6 +1162,41 @@ async function adminSaveUpstashCreds() {
   }
 }
 
+async function adminCacheCurrentFolderThumbs(driveId, folderId) {
+  var btn = document.getElementById('adminCacheFolderBtn');
+  var cntEl = document.getElementById('adminKvCountText');
+  if (btn) { btn.disabled = true; btn.textContent = 'Caching…'; }
+  var fileOffset = 0;
+  var totalSaved = 0;
+  var done = false;
+  try {
+    while (!done) {
+      var res = await apiAdminBackfillThumbs(driveId, 0, fileOffset, 35, folderId || 'root');
+      if (!res || res.error) {
+        toast((res && res.error) || 'Failed to cache folder thumbs', 'error');
+        break;
+      }
+      totalSaved += (res.savedCount || 0);
+      fileOffset = typeof res.nextFileOffset === 'number' ? res.nextFileOffset : 0;
+      done = !!res.done;
+      if (btn) btn.textContent = 'Caching… +' + totalSaved;
+    }
+    if (done) {
+      if (window._folderThumbCache) {
+        delete window._folderThumbCache[(driveId || '') + ':' + (folderId || 'root')];
+      }
+      toast('Cached ' + totalSaved + ' new folder thumbnail(s) in KV!', 'success', 4000);
+      if (typeof renderFilesPage === 'function' && _curPage === 'files') {
+        renderFilesPage(driveId, folderId || null);
+      }
+    }
+  } catch(e) {
+    toast('Cache error: ' + e.message, 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Cache Folder'; }
+  }
+}
+
 async function startBackfillAllThumbs(driveFilter, silent) {
   var btn = document.getElementById('btnBackfillAllThumbs');
   var box = document.getElementById('backfillProgressBox');

@@ -1103,6 +1103,8 @@ async function hUC(req,env){
   if (tUrl && googleFileId && typeof tUrl === 'string' && tUrl.startsWith('data:image/')) {
     const p = batchSaveThumbsToUpstash(env, db, [{ driveId: drv.id, folderId: folderId || null, googleFileId, dataUrl: tUrl }]).catch(() => {});
     if (_globalCtx && typeof _globalCtx.waitUntil === 'function') _globalCtx.waitUntil(p);
+  } else if (googleFileId) {
+    autoCacheMissingUploadThumbs(env, db, [{ driveId: drv.id, folderId: folderId || null, googleFileId, name, mimeType }]);
   }
   return J({ok:true});
 }
@@ -1346,6 +1348,50 @@ function saveThumbToUpstashBg(env, db, driveId, folderId, gId, buf, ct) {
 }
 
 let _lastThumbWriteErr = null;
+function autoCacheMissingUploadThumbs(env, db, candidates) {
+  if (!Array.isArray(candidates) || !candidates.length) return;
+  const MEDIA_EXT_RE = /\.(jpe?g|jpe|jfif|png|webp|gif|bmp|heic|heif|avif|svg|ico|tiff?|raw|dng|cr2|nef|arw|orf|sr2|mp4|m4v|mov|mkv|avi|webm|wmv|flv|3gp|3g2|mpe?g|ts|mts|m2ts|vob|ogv|rmvb|divx|asf|f4v)$/i;
+  const list = candidates.filter(c => c && c.googleFileId && c.driveId && ((c.mimeType && (c.mimeType.startsWith('image/') || c.mimeType.startsWith('video/'))) || MEDIA_EXT_RE.test(c.name || ''))).slice(0, 18);
+  if (!list.length) return;
+  const task = (async () => {
+    await new Promise(r => setTimeout(r, 3500));
+    const tokenMap = new Map();
+    const thumbItems = [];
+    for (const item of list) {
+      try {
+        let at = tokenMap.get(item.driveId);
+        if (!at) {
+          const drv = (db.drives || []).find(d => d.id === item.driveId);
+          if (!drv || !drv.encToken) continue;
+          at = await gAT(env, drv.encToken).catch(() => null);
+          if (!at) continue;
+          tokenMap.set(item.driveId, at);
+        }
+        const metaUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.googleFileId)}?fields=id,thumbnailLink&supportsAllDrives=true`;
+        const mRes = await fetch(metaUrl, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false }));
+        if (!mRes.ok) continue;
+        const mData = await mRes.json().catch(() => ({}));
+        if (!mData.thumbnailLink) continue;
+        const tUrl = mData.thumbnailLink.replace(/=s\d+.*$/, '=s200');
+        let tResp = await fetch(tUrl, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false }));
+        if (!tResp.ok) tResp = await fetch(tUrl, { signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false }));
+        if (!tResp.ok) continue;
+        const buf = await tResp.arrayBuffer();
+        if (buf && buf.byteLength > 0 && buf.byteLength <= 36000) {
+          const ct = tResp.headers.get('Content-Type') || 'image/jpeg';
+          thumbItems.push({ driveId: item.driveId, folderId: item.folderId || null, googleFileId: item.googleFileId, dataUrl: abToDataUrl(buf, ct) });
+        }
+      } catch(e) {}
+    }
+    if (thumbItems.length > 0) {
+      await batchSaveThumbsToUpstash(env, db, thumbItems).catch(() => {});
+    }
+  })();
+  try {
+    if (_globalCtx && typeof _globalCtx.waitUntil === 'function') _globalCtx.waitUntil(task);
+  } catch(e) {}
+}
+
 async function batchSaveThumbsToUpstash(env, db, items) {
   _lastThumbWriteErr = null;
   if (!Array.isArray(items) || !items.length) return 0;
@@ -1493,6 +1539,8 @@ async function hAdminBackfillThumbs(req, env) {
 
   const body = await req.json().catch(() => ({}));
   const driveFilter = body.driveId || null;
+  const hasFolderFilter = body.folderId !== undefined && body.folderId !== '';
+  const folderFilter = hasFolderFilter ? (body.folderId === 'root' || body.folderId === null ? null : body.folderId) : undefined;
   const folderCursor = parseInt(body.folderIndex || 0, 10) || 0;
   const fileOffset = parseInt(body.fileOffset || 0, 10) || 0;
   const chunkLimit = Math.min(36, Math.max(5, parseInt(body.limit || 35, 10) || 35));
@@ -1504,6 +1552,7 @@ async function hAdminBackfillThumbs(req, env) {
   for (const f of (db.files || [])) {
     if (f.trashed || f.destroyed || !f.googleFileId) continue;
     if (driveFilter && f.driveId !== driveFilter) continue;
+    if (hasFolderFilter && (f.folderId || null) !== folderFilter) continue;
     const isMedia = (f.mimeType && (f.mimeType.startsWith('image/') || f.mimeType.startsWith('video/'))) ||
       MEDIA_EXT_RE.test(f.name || '');
     if (!isMedia) continue;
@@ -1587,7 +1636,7 @@ async function hAdminBackfillThumbs(req, env) {
         failedCount++;
         return;
       }
-      const compactUrl = tLink.replace(/=s\d+$/, '=s200');
+      const compactUrl = tLink.replace(/=s\d+.*$/, '=s200');
       let tResp = await fetch(compactUrl, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false }));
       if (!tResp.ok) tResp = await fetch(compactUrl, { signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false }));
       if (!tResp.ok) {
@@ -1703,11 +1752,16 @@ async function hThumb(req,env,gId){
   }
 
   // 3. Packed Folder Thumbnail Cache hit (Cloudflare KV ~3ms / 0 Google Drive API calls!)
+  // For fullscreen high-res HEIC/RAW preview (sz >= s1000), try live Google high-res first and keep KV pack as instant fallback.
+  const isHighResReq = /^s(1\d{3}|2\d{3}|4\d{3})$/i.test(reqSz);
+  let kvFallbackDataUrl = null;
   try {
     const thKey = getThumbFolderKey(drv.id, fileObj ? fileObj.folderId : null);
     const pack = await readFolderThumbPack(env, db, thKey);
     const cachedDataUrl = pack && pack[gId];
-    if (typeof cachedDataUrl === 'string' && cachedDataUrl.startsWith('data:')) {
+    if (isHighResReq && typeof cachedDataUrl === 'string' && cachedDataUrl.startsWith('data:')) {
+      kvFallbackDataUrl = cachedDataUrl;
+    } else if (typeof cachedDataUrl === 'string' && cachedDataUrl.startsWith('data:')) {
       const decoded = dataUrlToBytes(cachedDataUrl);
       if (decoded && decoded.buf) {
         if (_memThumbCache.size > 400) {
@@ -1765,7 +1819,7 @@ async function hThumb(req,env,gId){
 
   // Try Google Drive thumbnail link with auth header, and fallback without auth header
   if(gData.thumbnailLink){
-    const highResThumb = gData.thumbnailLink.replace(/=s\d+$/, '=' + reqSz);
+    const highResThumb = gData.thumbnailLink.replace(/=s\d+.*$/, '=' + reqSz);
     let tResp = await fetch(highResThumb, {
       headers: { Authorization: `Bearer ${at}` }
     }).catch(() => ({ ok: false }));
@@ -1835,7 +1889,77 @@ async function hThumb(req,env,gId){
     }
   }
 
+  if (kvFallbackDataUrl) {
+    const decoded = dataUrlToBytes(kvFallbackDataUrl);
+    if (decoded && decoded.buf) {
+      return new Response(decoded.buf, { status: 200, headers: { ...COR, 'Content-Type': decoded.ct, 'Cache-Control': 'public, max-age=3600' } });
+    }
+  }
   return new Response('Thumbnail not available',{status:404,headers:{...COR,'Cache-Control':'no-cache, no-store, must-revalidate'}});
+}
+
+async function hMakeFilePublic(req, env) {
+  const url = new URL(req.url);
+  const body = await req.json().catch(() => ({}));
+  const gId = String(body.googleFileId || '').trim();
+  if (!gId) return J({ error: 'googleFileId required' }, 400);
+
+  let ses = await vSes(req, env, null);
+  const db = await uGet(env, 'td:db');
+  if (!db) return J({ error: 'DB error' }, 500);
+  const fileObj = (db.files || []).find(f => f.googleFileId === gId);
+
+  if (fileObj) {
+    if (fileObj.adminOnly && ses !== 'admin') return J({ error: 'Access denied' }, 403);
+    if (fileObj.destroyed && ses !== 'admin') return J({ error: 'Access denied' }, 403);
+    if (Array.isArray(fileObj.allowedUsers) && fileObj.allowedUsers.length && ses !== 'admin' && (!ses || !fileObj.allowedUsers.includes(ses))) {
+      return J({ error: 'Access denied' }, 403);
+    }
+    if (isFolderAccessDenied(fileObj.folderId, db, ses)) return J({ error: 'Access denied' }, 403);
+  } else if (ses !== 'admin') {
+    return J({ error: 'Admin required for unindexed files' }, 403);
+  }
+
+  const dId = body.driveId || (fileObj ? fileObj.driveId : null);
+  if (!ses) {
+    const isPublicDrive = isDriveOpen(dId, db) || (!dId && getOpenDriveIds(db).length > 0);
+    if (!isPublicDrive) return J({ error: 'Sign in required' }, 401);
+  }
+  const drv = (db.drives || []).find(d => d.id === dId) || (db.drives || [])[0];
+  if (!drv || !drv.encToken) return J({ error: 'Drive not found' }, 404);
+  if (!ses && drv.passwordHash && !await vDriveToken(req, env, drv.id)) {
+    return J({ error: 'Drive is locked by password' }, 403);
+  }
+
+  let at = await gAT(env, drv.encToken).catch(() => null);
+  if (!at) at = await gAT(env, drv.encToken, true).catch(() => null);
+  if (!at) return J({ error: 'Drive auth unavailable' }, 401);
+
+  const permUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(gId)}/permissions?supportsAllDrives=true`;
+  let pRes = await fetch(permUrl, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${at}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role: 'reader', type: 'anyone' }),
+    signal: AbortSignal.timeout(5000)
+  }).catch(e => ({ ok: false, status: 500, _err: e.message }));
+
+  if (pRes.status === 401) {
+    at = await gAT(env, drv.encToken, true).catch(() => null);
+    if (at) {
+      pRes = await fetch(permUrl, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${at}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: 'reader', type: 'anyone' }),
+        signal: AbortSignal.timeout(5000)
+      }).catch(() => ({ ok: false, status: 500 }));
+    }
+  }
+
+  if (!pRes.ok) {
+    const errTxt = pRes.text ? await pRes.text().catch(() => '') : (pRes._err || '');
+    return J({ ok: false, error: 'Google Drive blocked public link permission: ' + errTxt.slice(0, 120) }, 200);
+  }
+  return J({ ok: true });
 }
 
 async function hRenameFile(req,env,fileId){
@@ -4761,6 +4885,9 @@ async function hUBC(req, env) {
     }
     if (thumbDataUrl && googleFileId) {
       thumbItems.push({ driveId, folderId: folderId || null, googleFileId, dataUrl: thumbDataUrl });
+    } else if (googleFileId) {
+      if (!body._missingThumbCandidates) body._missingThumbCandidates = [];
+      body._missingThumbCandidates.push({ driveId, folderId: folderId || null, googleFileId, name, mimeType });
     }
   }
 
@@ -4785,6 +4912,9 @@ async function hUBC(req, env) {
     const p = batchSaveThumbsToUpstash(env, db, thumbItems).catch(() => {});
     if (_globalCtx && typeof _globalCtx.waitUntil === 'function') _globalCtx.waitUntil(p);
     else await p;
+  }
+  if (Array.isArray(body._missingThumbCandidates) && body._missingThumbCandidates.length > 0) {
+    autoCacheMissingUploadThumbs(env, db, body._missingThumbCandidates);
   }
 
   return J({ ok: true, addedCount: added.length });
@@ -4918,6 +5048,36 @@ async function ensureTripUsers(db) {
 
 function getDriveTripUsers(db, driveId) {
   return (db.tripUsers || []).filter(u => (u.driveId || DEFAULT_TRIP_DRIVE_ID) === driveId);
+}
+
+function computeBillMemberShares(bill, fallbackUsers, activeSet) {
+  const amt = parseFloat(bill && bill.amount) || 0;
+  let splits = (bill && Array.isArray(bill.splitMembers) && bill.splitMembers.length > 0)
+    ? bill.splitMembers.map(x => String(x).toLowerCase())
+    : (fallbackUsers || []);
+  if (activeSet) splits = splits.filter(x => activeSet.has(x));
+  if (!splits.length) return {};
+
+  const custom = bill && bill.customSplits && typeof bill.customSplits === 'object' ? bill.customSplits : null;
+  if (custom && bill.splitMode === 'custom') {
+    const out = {};
+    let totalCustom = 0;
+    const customLc = {};
+    for (const [k, v] of Object.entries(custom)) {
+      const val = Math.max(0, parseFloat(v) || 0);
+      customLc[k.toLowerCase()] = val;
+    }
+    splits.forEach(m => {
+      const v = customLc[m] !== undefined ? customLc[m] : 0;
+      out[m] = v;
+      totalCustom += v;
+    });
+    if (totalCustom > 0) return out;
+  }
+  const perHead = amt / splits.length;
+  const out = {};
+  splits.forEach(m => { out[m] = perHead; });
+  return out;
 }
 
 async function hTripAPI(req, env, subpath, method) {
@@ -5175,13 +5335,10 @@ async function hTripAPI(req, env, subpath, method) {
       const amt = parseFloat(b.amount) || 0;
       totalExpenses += amt;
       const payer = (b.paidBy || '').toLowerCase();
-      const splits = (b.splitMembers && b.splitMembers.length > 0)
-        ? b.splitMembers.map(m => m.toLowerCase()).filter(m => activeUsernamesSet.has(m))
-        : allUsers;
-      const share = splits.length > 0 ? (amt / splits.length) : 0;
+      const shareMap = computeBillMemberShares(b, allUsers, activeUsernamesSet);
 
-      splits.forEach(m => {
-        if (m !== payer && pairwise[m] && pairwise[m][payer] !== undefined) {
+      Object.entries(shareMap).forEach(([m, share]) => {
+        if (m !== payer && pairwise[m] && pairwise[m][payer] !== undefined && share > 0) {
           pairwise[m][payer] += share;
         }
       });
@@ -5273,11 +5430,9 @@ async function hTripAPI(req, env, subpath, method) {
       (trip.bills || []).forEach(b => {
         const amt = parseFloat(b.amount) || 0;
         if ((b.paidBy || '').toLowerCase() === un) paid += amt;
-        const splits = (b.splitMembers && b.splitMembers.length > 0)
-          ? b.splitMembers.map(x => x.toLowerCase()).filter(x => activeUsernamesSet.has(x))
-          : allUsers;
-        if (splits.includes(un)) {
-          share += (amt / (splits.length || 1));
+        const shareMap = computeBillMemberShares(b, allUsers, activeUsernamesSet);
+        if (shareMap[un] !== undefined) {
+          share += shareMap[un];
         }
       });
       let settledDelta = 0;
@@ -5425,7 +5580,7 @@ async function hTripAPI(req, env, subpath, method) {
   if (subpath === 'bill' && method === 'POST') {
     if (!loggedInUser) return J({ error: 'Unauthorized — Please login to add bill' }, 401);
     const body = await req.json().catch(() => ({}));
-    const { folderId, title, amount, splitMembers, receiptImage, driveId: bodyDriveId } = body;
+    const { folderId, title, amount, splitMembers, customSplits, splitMode, receiptImage, driveId: bodyDriveId } = body;
     if (!folderId || !title || !amount) return J({ error: 'Missing required bill fields' }, 400);
 
     const driveId = resolveTripDriveId(db, folderId, bodyDriveId || loggedInDriveId);
@@ -5440,6 +5595,14 @@ async function hTripAPI(req, env, subpath, method) {
       ? splitMembers.map(x => String(x).trim().toLowerCase()).filter(Boolean)
       : (Array.isArray(db.tripData[folderId].members) && db.tripData[folderId].members.length ? db.tripData[folderId].members : [loggedInUser.toLowerCase()]);
 
+    let cleanCustomSplits = null;
+    if (splitMode === 'custom' && customSplits && typeof customSplits === 'object') {
+      cleanCustomSplits = {};
+      effectiveSplits.forEach(m => {
+        cleanCustomSplits[m] = Math.max(0, parseFloat(customSplits[m]) || 0);
+      });
+    }
+
     const newBill = {
       id: uid(),
       title: String(title).trim(),
@@ -5447,6 +5610,8 @@ async function hTripAPI(req, env, subpath, method) {
       paidBy: loggedInUser.toLowerCase(),
       paidByName: userObj ? userObj.name : loggedInUser,
       splitMembers: effectiveSplits,
+      splitMode: cleanCustomSplits ? 'custom' : 'equal',
+      customSplits: cleanCustomSplits,
       receiptImage: receiptImage || null,
       date: new Date().toISOString()
     };
@@ -5609,7 +5774,7 @@ async function hTripAPI(req, env, subpath, method) {
   if (subpath === 'bill/edit' && method === 'POST') {
     if (!loggedInUser && !adminSes) return J({ error: 'Unauthorized' }, 401);
     const body = await req.json().catch(() => ({}));
-    const { folderId, billId, title, amount, splitMembers, receiptImage } = body;
+    const { folderId, billId, title, amount, splitMembers, customSplits, splitMode, receiptImage } = body;
     if (!folderId || !billId || !title || !amount) return J({ error: 'Missing required bill fields' }, 400);
     const trip = db.tripData[folderId];
     if (!trip || !trip.bills) return J({ error: 'Trip not found' }, 404);
@@ -5623,6 +5788,17 @@ async function hTripAPI(req, env, subpath, method) {
     bill.amount = parseFloat(amount);
     if (Array.isArray(splitMembers) && splitMembers.length > 0) {
       bill.splitMembers = splitMembers.map(x => String(x).trim().toLowerCase()).filter(Boolean);
+    }
+    if (splitMode === 'custom' && customSplits && typeof customSplits === 'object') {
+      const cleanCustom = {};
+      (bill.splitMembers || []).forEach(m => {
+        cleanCustom[m] = Math.max(0, parseFloat(customSplits[m]) || 0);
+      });
+      bill.splitMode = 'custom';
+      bill.customSplits = cleanCustom;
+    } else if (splitMode === 'equal') {
+      bill.splitMode = 'equal';
+      bill.customSplits = null;
     }
     if (receiptImage !== undefined) {
       bill.receiptImage = receiptImage || null;
@@ -5726,11 +5902,10 @@ async function hTripAPI(req, env, subpath, method) {
             lifetimeStats[payerUn].lifetimePaid += amt;
             lifetimeStats[payerUn].billsCreatedCount++;
           }
-          const splits = (b.splitMembers || dUsers.map(x => x.username)).map(x => x.toLowerCase());
-          const perHead = amt / (splits.length || 1);
-          splits.forEach(memberUn => {
-            if (lifetimeStats[memberUn]) lifetimeStats[memberUn].lifetimeShare += perHead;
-            if (memberUn !== payerUn) addDebt(memberUn, payerUn, perHead);
+          const shareMap = computeBillMemberShares(b, dUsers.map(x => x.username.toLowerCase()), null);
+          Object.entries(shareMap).forEach(([memberUn, memShare]) => {
+            if (lifetimeStats[memberUn]) lifetimeStats[memberUn].lifetimeShare += memShare;
+            if (memberUn !== payerUn && memShare > 0) addDebt(memberUn, payerUn, memShare);
           });
 
           if (!billsByUser[payerUn]) billsByUser[payerUn] = [];
@@ -6376,6 +6551,7 @@ export async function onRequest(ctx){
     if(p==='admin/backfill-thumbs'&&m==='POST')return hAdminBackfillThumbs(request,env);
     if(p==='thumbs/pack'&&m==='GET')return hGetThumbPack(request,env);
     if(p==='thumbs/batch-save'&&m==='POST')return hBatchSaveThumbs(request,env);
+    if(p==='file/make-public'&&m==='POST')return hMakeFilePublic(request,env);
     if(p.startsWith('trip/'))return hTripAPI(request,env,p.replace(/^trip\//,''),m);
     if(p==='auth/login'&&m==='POST')return hAL(request,env);
     if(p==='auth/user-login'&&m==='POST')return hUL(request,env);

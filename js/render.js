@@ -362,10 +362,21 @@ function renderFilesPage(driveId, folderId){
     ?`<div class="file-grid ${sz}">${folders.map(f=>folderCard(f)).join('')}${files.map(f=>fileCard(f)).join('')}</div>`
     :`<div class="file-list"><div class="fl-hdr"><span>Name</span><span>Size</span><span>Date</span><span></span></div>${folders.map(f=>folderRow(f)).join('')}${files.map(f=>fileRow(f)).join('')}</div>`;
 
+  const isAdminUser = S.ses && S.ses.role === 'admin';
+  const mediaFilesList = files.filter(function(f){ const c = ftCfg(f.name, f.mimeType).cat; return c === 'image' || c === 'video'; });
+  const cachedPackObj = window._folderThumbCache[pk] || {};
+  const initCachedCount = mediaFilesList.filter(function(f){ return !!cachedPackObj[f.googleFileId]; }).length;
+  const adminKvChipHtml = (isAdminUser && mediaFilesList.length > 0)
+    ? `<span id="adminKvFolderChip" style="display:inline-flex;align-items:center;gap:6px;background:rgba(48,209,88,0.12);border:1px solid rgba(48,209,88,0.3);color:#30d158;padding:2px 9px;border-radius:20px;font-size:.72rem;font-weight:700">
+        <i class="fas fa-bolt"></i> <span id="adminKvCountText">${hasPackLoaded ? initCachedCount : '…'}/${mediaFilesList.length} KV Cached</span>
+        ${(!hasPackLoaded || initCachedCount < mediaFilesList.length) ? `<button id="adminCacheFolderBtn" onclick="adminCacheCurrentFolderThumbs('${esc(driveId)}','${esc(folderId||'')}')" style="background:rgba(48,209,88,0.22);border:none;color:#fff;padding:1px 7px;border-radius:12px;font-size:.68rem;font-weight:700;cursor:pointer" title="Admin: Cache missing thumbnails for this folder into fast KV">Cache Folder</button>` : ''}
+      </span>`
+    : '';
+
   pc.innerHTML=`<div class="explorer-page">
     <div class="ex-toolbar">${toolbarHtml(driveId,folderId)}</div>
     <div class="ex-content" id="exContent">${html}</div>
-    <div class="ex-statusbar"><span>${folders.length+files.length} items${folders.length?', '+folders.length+' folders':''}</span><span>${total?fmt(total):''}</span></div>
+    <div class="ex-statusbar"><span>${folders.length+files.length} items${folders.length?', '+folders.length+' folders':''}</span><span style="display:flex;align-items:center;gap:10px">${adminKvChipHtml}<span>${total?fmt(total):''}</span></span></div>
   </div>`;
   wireToolbar();
   setupDragDrop();
@@ -373,6 +384,13 @@ function renderFilesPage(driveId, folderId){
     apiFetchFolderThumbPack(driveId, folderId).then(function(res) {
       var thumbs = (res && res.thumbs) ? res.thumbs : {};
       window._folderThumbCache[pk] = thumbs;
+      if (S.ses && S.ses.role === 'admin') {
+        var kvCntEl = document.getElementById('adminKvCountText');
+        var cachedNow = mediaFilesList.filter(function(f){ return !!thumbs[f.googleFileId]; }).length;
+        if (kvCntEl) kvCntEl.textContent = cachedNow + '/' + mediaFilesList.length + ' KV Cached';
+        var cBtn = document.getElementById('adminCacheFolderBtn');
+        if (cBtn && cachedNow >= mediaFilesList.length) cBtn.style.display = 'none';
+      }
       pc.querySelectorAll('img[data-gid]').forEach(function(img) {
         var gid = img.getAttribute('data-gid');
         var defSrc = img.getAttribute('data-deferred-src');
@@ -1020,6 +1038,9 @@ function updateSelectionUI() {
     if (msDeleteBtn) msDeleteBtn.style.display = canDelete ? '' : 'none';
     const msPermBtn = $('msPermanentDeleteBtn');
     if (msPermBtn) msPermBtn.style.display = isAdmin ? '' : 'none';
+    const canDownload = isAdmin || !S.db || !S.db.policy || S.db.policy.allowUserDownload !== false;
+    const msZipBtn = $('msZipBtn');
+    if (msZipBtn) msZipBtn.style.display = canDownload ? '' : 'none';
   }
 
   document.querySelectorAll('.fg-card, .fl-row, .folder-chip-card').forEach(el => {
@@ -1031,6 +1052,108 @@ function updateSelectionUI() {
     const chk = el.querySelector('.row-select-check');
     if (chk) chk.checked = !!isSelected;
   });
+}
+
+
+async function downloadSelectedAsZip() {
+  if (!S.selectedFiles || S.selectedFiles.size === 0 || !S.db) return;
+  var isAdmin = S.ses && S.ses.role === 'admin';
+  if (!isAdmin && S.db.policy && S.db.policy.allowUserDownload === false) {
+    return toast('Downloads are disabled by administrator', 'warning');
+  }
+  if (typeof buildZipBlob !== 'function') {
+    return toast('ZIP builder unavailable — refresh the page', 'error');
+  }
+  var selectedIds = Array.from(S.selectedFiles);
+  var fileEntries = [];
+  var seenFileIds = new Set();
+  var folderMap = new Map((S.db.folders || []).map(function(f){ return [f.id, f]; }));
+
+  function collectFolderFiles(fId, prefix) {
+    (S.db.files || []).forEach(function(fl) {
+      if (!fl.trashed && !fl.destroyed && fl.folderId === fId && !seenFileIds.has(fl.id)) {
+        seenFileIds.add(fl.id);
+        fileEntries.push({ file: fl, zipPath: prefix + fl.name });
+      }
+    });
+    (S.db.folders || []).forEach(function(sub) {
+      if (!sub.trashed && !sub.destroyed && sub.parentId === fId) {
+        collectFolderFiles(sub.id, prefix + sub.name + '/');
+      }
+    });
+  }
+
+  selectedIds.forEach(function(id) {
+    var f = (S.db.files || []).find(function(x){ return x.id === id; });
+    if (f && !f.trashed && !f.destroyed && !seenFileIds.has(f.id)) {
+      seenFileIds.add(f.id);
+      fileEntries.push({ file: f, zipPath: f.name });
+      return;
+    }
+    var fld = folderMap.get(id);
+    if (fld && !fld.trashed && !fld.destroyed) {
+      collectFolderFiles(fld.id, fld.name + '/');
+    }
+  });
+
+  if (!fileEntries.length) return toast('No downloadable files found in selection', 'warning');
+  if (fileEntries.length > 80) {
+    if (!confirm('You selected ' + fileEntries.length + ' files. Downloading all into a browser ZIP may use significant memory. Continue?')) return;
+  }
+
+  var zipBtn = $('msZipBtn');
+  if (zipBtn) zipBtn.disabled = true;
+  var doneCnt = 0;
+  var zipData = [];
+  var usedNames = new Set();
+  toast('Preparing ZIP (' + fileEntries.length + ' files)…', 'info', 4000);
+
+  try {
+    var queue = [...fileEntries];
+    var workers = Array.from({ length: Math.min(3, queue.length) }, async function() {
+      while (queue.length) {
+        var entry = queue.shift();
+        var fl = entry.file;
+        var url = getFileDownloadUrl(fl.googleFileId, fl.driveId || _driveId, false);
+        try {
+          var resp = await fetch(url);
+          if (resp.ok) {
+            var buf = await resp.arrayBuffer();
+            var name = entry.zipPath;
+            while (usedNames.has(name)) {
+              var dot = name.lastIndexOf('.');
+              name = dot > 0 ? (name.slice(0, dot) + '_' + doneCnt + name.slice(dot)) : (name + '_' + doneCnt);
+            }
+            usedNames.add(name);
+            zipData.push({ name: name, data: new Uint8Array(buf) });
+          }
+        } catch(e) {}
+        doneCnt++;
+        if (zipBtn) zipBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> ' + doneCnt + '/' + fileEntries.length;
+      }
+    });
+    await Promise.all(workers);
+
+    if (!zipData.length) return toast('Failed to fetch selected files for ZIP', 'error');
+    var blob = buildZipBlob(zipData);
+    var curFold = _folderId ? folderMap.get(_folderId) : null;
+    var zipName = (curFold ? curFold.name : 'TeleDrive_Files').replace(/[^a-zA-Z0-9_-]/g, '_') + '.zip';
+    var a = document.createElement('a');
+    var objUrl = URL.createObjectURL(blob);
+    a.href = objUrl;
+    a.download = zipName;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function() { URL.revokeObjectURL(objUrl); a.remove(); }, 2500);
+    toast('ZIP downloaded (' + zipData.length + ' files)!', 'success', 4000);
+  } catch(e) {
+    toast('ZIP error: ' + e.message, 'error');
+  } finally {
+    if (zipBtn) {
+      zipBtn.disabled = false;
+      zipBtn.innerHTML = '<i class="fas fa-file-zipper"></i> ZIP';
+    }
+  }
 }
 
 async function deleteSelectedFiles() {
