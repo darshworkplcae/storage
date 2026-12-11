@@ -645,25 +645,7 @@ function handleVideoThumbFallback(imgEl) {
   var vidId = imgEl.dataset.vidId;
   var gId = imgEl.dataset.gid;
 
-  // 1. Try to capture a frame directly from the streaming video URL
-  if (vidUrl) {
-    captureVideoFrameFromUrl(vidUrl, function(dataUrl) {
-      if (dataUrl && imgEl.isConnected) {
-        imgEl.src = dataUrl;
-        imgEl.style.display = 'block';
-        if (poster) poster.style.display = 'none';
-        try {
-          if (gId) localStorage.setItem('td_vthumb_' + gId, dataUrl);
-          if (vidId) localStorage.setItem('td_vthumb_' + vidId, dataUrl);
-          if (gId && typeof apiBatchSaveThumbs === 'function') {
-            var dId = imgEl.getAttribute('data-drive-id') || _driveId || '';
-            var fId = imgEl.getAttribute('data-folder-id') || _folderId || null;
-            apiBatchSaveThumbs([{ driveId: dId, folderId: fId, googleFileId: gId, dataUrl: dataUrl }]).catch(function(){});
-          }
-        } catch(e) {}
-      }
-    });
-  }
+  // Lazy load: never stream full video in background; video loads only when user clicks.
 
   // 2. Start smart retry polling for Google Drive async thumbnail generation (max 2 retries)
   var retries = parseInt(imgEl.dataset.retries || '0', 10);

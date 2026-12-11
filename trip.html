@@ -600,7 +600,7 @@
     <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl max-w-md w-full p-4 sm:p-5 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto custom-scroll my-auto">
       <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
         <h3 class="font-bold text-white text-sm flex items-center gap-1.5">
-          <i class="fas fa-file-circle-plus text-[var(--clay-light)]"></i> Add Trip Bill
+          <i class="fas fa-file-circle-plus text-[var(--clay-light)]"></i> <span id="addBillModalTitle">Add Trip Bill</span>
         </h3>
         <button onclick="closeAddBillModal()" class="text-[var(--text-muted)] hover:text-white tap-active p-1"><i class="fas fa-times"></i></button>
       </div>
@@ -867,6 +867,7 @@
       currentPayTarget: null,
       uploadedReceiptBase64: null,
       uploadedQrBase64: null,
+      editingBillId: null,
       mutualSettlementEnabled: localStorage.getItem('td_mutual_settlement') === '1'
     };
 
@@ -1897,11 +1898,19 @@
       top += '</div>';
 
       var isCreator = state.currentUser && state.currentUser.username.toLowerCase() === (b.paidBy || '').toLowerCase();
-      var deleteBtn = isCreator ? '<button onclick="confirmDeleteBill(\'' + b.id + '\', \'' + b.title.replace(/'/g, "\\'") + '\')" class="text-rose-400 hover:text-rose-300 text-[11px] font-semibold flex items-center gap-1 transition"><i class="fas fa-trash-alt"></i> Delete</button>' : '';
+      var isDarshan = state.currentUser && state.currentUser.username.toLowerCase() === 'darshan';
+      var isAdmin = state.currentUser && state.currentUser.username.toLowerCase() === 'admin';
+      var canModify = isCreator || isDarshan || isAdmin;
+      var actionBtns = canModify
+        ? '<div class="flex items-center gap-3">' +
+            '<button onclick="openEditBillModal(\'' + b.id + '\')" class="text-amber-400 hover:text-amber-300 text-[11px] font-semibold flex items-center gap-1 transition"><i class="fas fa-pen"></i> Edit</button>' +
+            '<button onclick="confirmDeleteBill(\'' + b.id + '\', \'' + b.title.replace(/'/g, "\\'") + '\')" class="text-rose-400 hover:text-rose-300 text-[11px] font-semibold flex items-center gap-1 transition"><i class="fas fa-trash-alt"></i> Delete</button>' +
+          '</div>'
+        : '';
 
       var bot = '<div class="pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between text-[11px] text-[var(--text-muted)]">' +
         '<span>Split ' + splitsCount + ' ways (₹' + perHead.toLocaleString() + '/each)</span>' +
-        deleteBtn +
+        actionBtns +
         '</div>';
 
       card.innerHTML = top + bot;
@@ -2028,6 +2037,11 @@
         openLoginModal();
         return;
       }
+      state.editingBillId = null;
+      var titleEl = $('addBillModalTitle');
+      if (titleEl) titleEl.textContent = 'Add Trip Bill';
+      var saveBtn = $('saveNewBillBtn');
+      if (saveBtn) saveBtn.textContent = 'Save Bill & Auto-Split';
       $('addBillPayerDisplay').textContent = state.currentUser.name;
       $('addBillTitle').value = '';
       $('addBillAmount').value = '';
@@ -2070,7 +2084,47 @@
       $('addBillModal').classList.remove('hidden');
     }
 
+    function openEditBillModal(billId) {
+      if (!state.currentUser) {
+        toast('Please login first to edit bills', 'warning');
+        openLoginModal();
+        return;
+      }
+      var bills = (state.tripData && state.tripData.bills) || [];
+      var b = bills.find(function(x) { return x.id === billId; });
+      if (!b) return toast('Bill not found', 'error');
+
+      openAddBillModal();
+      state.editingBillId = b.id;
+      var titleEl = $('addBillModalTitle');
+      if (titleEl) titleEl.textContent = 'Edit Trip Bill';
+      var saveBtn = $('saveNewBillBtn');
+      if (saveBtn) saveBtn.textContent = 'Update Bill & Auto-Split';
+      $('addBillPayerDisplay').textContent = b.paidByName || b.paidBy || state.currentUser.name;
+      $('addBillTitle').value = b.title || '';
+      $('addBillAmount').value = b.amount || '';
+
+      var splitSet = new Set((b.splitMembers || []).map(function(m) { return String(m).toLowerCase(); }));
+      state.splitCheckboxes.clear();
+      var container = $('addBillMembersCheckboxes');
+      Array.from(container.querySelectorAll('input[type="checkbox"]')).forEach(function(cb) {
+        var checked = splitSet.has(String(cb.value).toLowerCase());
+        cb.checked = checked;
+        if (checked) state.splitCheckboxes.add(cb.value);
+      });
+
+      if (b.receiptImage) {
+        state.uploadedReceiptBase64 = b.receiptImage;
+        $('receiptPreviewThumb').src = b.receiptImage;
+        $('receiptPreviewThumb').classList.remove('hidden');
+        $('receiptPrompt').classList.add('hidden');
+        var remBtn = $('receiptRemoveBtn');
+        if (remBtn) remBtn.classList.remove('hidden');
+      }
+    }
+
     function closeAddBillModal() {
+      state.editingBillId = null;
       $('addBillModal').classList.add('hidden');
     }
 
@@ -2167,24 +2221,29 @@
       var members = Array.from(state.splitCheckboxes);
       if (!members.length) return toast('Select at least one member to split with', 'warning');
 
+      var isEdit = !!state.editingBillId;
       var btn = $('saveNewBillBtn');
       btn.disabled = true;
-      btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving Bill…';
+      btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> ' + (isEdit ? 'Updating Bill…' : 'Saving Bill…');
 
       try {
-        var res = await apiFetch('bill', {
+        var payload = {
+          folderId: state.curFolderId,
+          title: title,
+          amount: amount,
+          splitMembers: members,
+          receiptImage: state.uploadedReceiptBase64 || null
+        };
+        if (isEdit) payload.billId = state.editingBillId;
+
+        var res = await apiFetch(isEdit ? 'bill/edit' : 'bill', {
           method: 'POST',
-          body: JSON.stringify({
-            folderId: state.curFolderId,
-            title: title,
-            amount: amount,
-            splitMembers: members,
-            receiptImage: state.uploadedReceiptBase64 || null
-          })
+          body: JSON.stringify(payload)
         });
 
         if (res && res.ok) {
-          toast('Bill "' + title + '" saved! Split among ' + members.length + ' friends.', 'success');
+          toast(isEdit ? ('Bill "' + title + '" updated!') : ('Bill "' + title + '" saved! Split among ' + members.length + ' friends.'), 'success');
+          state.editingBillId = null;
           closeAddBillModal();
           await loadTripData();
         } else {
@@ -2194,7 +2253,7 @@
         toast('Error: ' + e.message, 'error');
       } finally {
         btn.disabled = false;
-        btn.innerHTML = 'Save Bill & Auto-Split';
+        btn.innerHTML = state.editingBillId ? 'Update Bill & Auto-Split' : 'Save Bill & Auto-Split';
       }
     }
 

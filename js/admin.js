@@ -701,6 +701,10 @@ async function scanDriveFiles(driveId) {
     renderSettingsPage();
     renderSidebarStorage();
     if (typeof _curPage !== 'undefined' && _curPage === 'files') renderFilesPage(_driveId, _folderId);
+    if (totalAddedFiles > 0 && typeof startBackfillAllThumbs === 'function') {
+      toast('Auto-caching thumbnails for ' + totalAddedFiles + ' new file(s) to fast KV…', 'info', 4500);
+      startBackfillAllThumbs(driveId === 'all' ? null : driveId, true);
+    }
   } catch(e) {
     toast(e.message || 'Scan error', 'error', 8000);
   }
@@ -1158,7 +1162,7 @@ async function adminSaveUpstashCreds() {
   }
 }
 
-async function startBackfillAllThumbs() {
+async function startBackfillAllThumbs(driveFilter, silent) {
   var btn = document.getElementById('btnBackfillAllThumbs');
   var box = document.getElementById('backfillProgressBox');
   var txt = document.getElementById('backfillProgressText');
@@ -1168,43 +1172,58 @@ async function startBackfillAllThumbs() {
   if (box) box.classList.remove('hidden');
 
   var folderIndex = 0;
+  var fileOffset = 0;
   var totalSaved = 0;
   var totalSkipped = 0;
+  var totalFailed = 0;
   var done = false;
 
   try {
     while (!done) {
-      var res = await apiAdminBackfillThumbs(null, folderIndex, 20);
+      var res = await apiAdminBackfillThumbs(driveFilter || null, folderIndex, fileOffset, 35);
       if (!res || res.error) {
-        if (res && res.upstashError) {
+        if (res && res.kvError) {
+          toast('Cloudflare KV write failed: ' + (res.error || 'KV limit or error'), 'error', 7000);
+        } else if (res && res.upstashError) {
           toast('Upstash Redis is not connected! Click "Configure Upstash Redis Creds" to enter working Upstash credentials.', 'error', 7000);
           var cbox = document.getElementById('upstashCredsBox');
-          if (cbox) cbox.classList.remove('hidden');
-        } else {
+          if (cbox && !silent) cbox.classList.remove('hidden');
+        } else if (!silent) {
           toast('Backfill stopped: ' + (res ? res.error : 'Network error'), 'error');
         }
         break;
       }
       totalSaved += (res.savedCount || 0);
       totalSkipped += (res.skippedCount || 0);
+      totalFailed += (res.failedCount || 0);
       var totalBuckets = Math.max(1, res.totalBuckets || 1);
       var curIdx = typeof res.nextFolderIndex === 'number' ? res.nextFolderIndex : (folderIndex + 1);
-      var pct = Math.min(100, Math.round((curIdx / totalBuckets) * 100));
+      var nextOffset = typeof res.nextFileOffset === 'number' ? res.nextFileOffset : 0;
+      var rem = typeof res.remainingInFolder === 'number' ? res.remainingInFolder : 0;
+      var progressUnits = res.done
+        ? totalBuckets
+        : (curIdx === folderIndex && (nextOffset + rem) > 0)
+          ? (folderIndex + (nextOffset / (nextOffset + rem)))
+          : curIdx;
+      var pct = Math.min(100, Math.round((progressUnits / totalBuckets) * 100));
 
-      if (txt) txt.textContent = 'Folder ' + Math.min(curIdx, totalBuckets) + '/' + totalBuckets + ' (' + (res.folderName || 'Root') + ') · Cached: ' + totalSaved + ' · Already had: ' + totalSkipped;
+      var shownFolderNum = res.done ? totalBuckets : Math.min(folderIndex + 1, totalBuckets);
+      if (txt) txt.textContent = 'Folder ' + shownFolderNum + '/' + totalBuckets + ' (' + (res.folderName || 'Root') + ') · Cached: ' + totalSaved + ' · Already had: ' + totalSkipped + (totalFailed > 0 ? (' · Uncached: ' + totalFailed) : '');
       if (pctEl) pctEl.textContent = pct + '%';
       if (fill) fill.style.width = pct + '%';
 
       done = !!res.done;
       folderIndex = curIdx;
-      await new Promise(function(r) { setTimeout(r, 150); });
+      fileOffset = nextOffset;
     }
     if (done) {
-      toast('Thumbnail caching complete! Newly cached: ' + totalSaved, 'success', 6000);
+      if (!silent || totalSaved > 0) {
+        toast('Thumbnail caching complete! Newly cached: ' + totalSaved + (totalSkipped ? (' · Already had: ' + totalSkipped) : ''), 'success', 6000);
+      }
       loadAdminUpstashStatus();
     }
   } catch (e) {
-    toast('Backfill error: ' + e.message, 'error');
+    if (!silent) toast('Backfill error: ' + e.message, 'error');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -1366,6 +1385,8 @@ function renderTripAdminDriveView(driveId) {
               uBills.map(function(b) {
                 var dateStr = b.date ? new Date(b.date).toLocaleDateString() : 'Recent';
                 var receiptUrl = b.receiptImage || b.proofPhoto;
+                window._adminTripBillMap = window._adminTripBillMap || {};
+                window._adminTripBillMap[b.id] = b;
                 if (receiptUrl) window._adminTripReceiptMap[b.id] = receiptUrl;
                 var proofBtn = receiptUrl
                   ? '<button onclick="viewAdminReceipt(\'' + esc(b.id) + '\', \'' + esc(b.title).replace(/'/g, "\\'") + '\')" class="btn-ghost xs" style="color:#00e5ff;border:1px solid rgba(0,229,255,0.3);border-radius:20px;padding:3px 10px;display:inline-flex;align-items:center;gap:5px;cursor:pointer"><i class="fas fa-image"></i> Receipt</button>'
@@ -1379,6 +1400,7 @@ function renderTripAdminDriveView(driveId) {
                   '<div style="display:flex;align-items:center;gap:10px">' +
                   '<div style="text-align:right"><div style="font-size:0.95rem;font-weight:800;color:#ffd60a">₹' + (b.amount || 0).toLocaleString() + '</div><div style="font-size:0.7rem;color:var(--text3)">' + (b.splitMembers ? b.splitMembers.length : 0) + ' members</div></div>' +
                   proofBtn +
+                  '<button class="icon-btn xs" onclick="adminEditTripBill(\'' + b.folderId + '\', \'' + b.id + '\')" title="Edit this bill" style="color:#ffd60a;border-color:rgba(255,214,10,0.3)"><i class="fas fa-pen"></i></button>' +
                   '<button class="icon-btn xs danger" onclick="adminDeleteTripBill(\'' + b.folderId + '\', \'' + b.id + '\')" title="Delete this bill"><i class="fas fa-trash-alt"></i></button>' +
                   '</div>' +
                   '</div>';
@@ -1538,6 +1560,58 @@ async function adminDeleteTripBill(folderId, billId) {
     }
   } catch(e) {
     toast('Error: ' + e.message, 'error');
+  }
+}
+
+function adminEditTripBill(folderId, billId) {
+  var b = (window._adminTripBillMap && window._adminTripBillMap[billId]) || null;
+  var oldModal = document.getElementById('adminEditBillModal');
+  if (oldModal) oldModal.remove();
+  var modal = document.createElement('div');
+  modal.id = 'adminEditBillModal';
+  modal.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.75);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:16px;';
+  modal.innerHTML =
+    '<div style="background:#181920;border:1px solid rgba(255,255,255,0.12);border-radius:16px;max-width:380px;width:100%;padding:18px;box-shadow:0 20px 50px rgba(0,0,0,0.6)">' +
+    '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px">' +
+    '<h3 style="margin:0;font-size:0.95rem;color:#fff"><i class="fas fa-pen" style="color:#ffd60a;margin-right:6px"></i> Edit Trip Bill</h3>' +
+    '<button onclick="document.getElementById(\'adminEditBillModal\').remove()" style="background:none;border:none;color:var(--text3);font-size:1.1rem;cursor:pointer"><i class="fas fa-times"></i></button>' +
+    '</div>' +
+    '<div style="display:flex;flex-direction:column;gap:10px">' +
+    '<div><label style="display:block;font-size:0.75rem;color:var(--text3);margin-bottom:4px">Bill Title</label><input id="adminEditBillTitle" class="inp" style="width:100%" value="' + esc(b ? b.title : '') + '"></div>' +
+    '<div><label style="display:block;font-size:0.75rem;color:var(--text3);margin-bottom:4px">Total Amount (₹)</label><input id="adminEditBillAmount" type="number" step="0.01" class="inp" style="width:100%" value="' + (b ? (b.amount || '') : '') + '"></div>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:6px">' +
+    '<button class="btn-ghost sm" onclick="document.getElementById(\'adminEditBillModal\').remove()">Cancel</button>' +
+    '<button id="adminSaveBillBtn" class="btn-primary sm" onclick="submitAdminEditBill(\'' + folderId + '\', \'' + billId + '\')">Save Changes</button>' +
+    '</div></div></div>';
+  document.body.appendChild(modal);
+}
+
+async function submitAdminEditBill(folderId, billId) {
+  var titleEl = document.getElementById('adminEditBillTitle');
+  var amtEl = document.getElementById('adminEditBillAmount');
+  var btn = document.getElementById('adminSaveBillBtn');
+  var title = titleEl ? titleEl.value.trim() : '';
+  var amount = amtEl ? parseFloat(amtEl.value) : 0;
+  if (!title) return toast('Enter a valid bill title', 'warning');
+  if (!amount || amount <= 0) return toast('Enter a valid amount', 'warning');
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  try {
+    var res = await apiFetch('trip/bill/edit', {
+      method: 'POST',
+      body: JSON.stringify({ folderId: folderId, billId: billId, title: title, amount: amount })
+    });
+    if (res && res.ok) {
+      toast('Bill updated successfully!', 'success');
+      var m = document.getElementById('adminEditBillModal');
+      if (m) m.remove();
+      loadFullTripAdminPanel();
+    } else {
+      toast(res ? (res.error || 'Update failed') : 'Error', 'error');
+      if (btn) { btn.disabled = false; btn.textContent = 'Save Changes'; }
+    }
+  } catch(e) {
+    toast('Error: ' + e.message, 'error');
+    if (btn) { btn.disabled = false; btn.textContent = 'Save Changes'; }
   }
 }
 

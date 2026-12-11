@@ -1345,7 +1345,9 @@ function saveThumbToUpstashBg(env, db, driveId, folderId, gId, buf, ct) {
   if (_globalCtx && typeof _globalCtx.waitUntil === 'function') _globalCtx.waitUntil(p);
 }
 
+let _lastThumbWriteErr = null;
 async function batchSaveThumbsToUpstash(env, db, items) {
+  _lastThumbWriteErr = null;
   if (!Array.isArray(items) || !items.length) return 0;
   const groups = new Map();
   for (const it of items) {
@@ -1374,7 +1376,9 @@ async function batchSaveThumbsToUpstash(env, db, items) {
           _memFolderPackCache.set(thKey, merged);
           saved += entries.length;
         }
-      } catch (e) {}
+      } catch (e) {
+        _lastThumbWriteErr = e.message || String(e);
+      }
     }
     // 2. Optional Upstash Redis mirror if configured
     if (url && tok) {
@@ -1382,6 +1386,7 @@ async function batchSaveThumbsToUpstash(env, db, items) {
       entries.forEach(e => kvPairs.push(e.gId, e.dataUrl));
       const res = await upsCmd(env, db, ['HSET', thKey, ...kvPairs]);
       if (!kv && !res.error) saved += entries.length;
+      else if (!kv && res.error) _lastThumbWriteErr = res.error;
     }
   }
   return saved;
@@ -1489,16 +1494,18 @@ async function hAdminBackfillThumbs(req, env) {
   const body = await req.json().catch(() => ({}));
   const driveFilter = body.driveId || null;
   const folderCursor = parseInt(body.folderIndex || 0, 10) || 0;
-  const chunkLimit = Math.min(24, Math.max(5, parseInt(body.limit || 20, 10) || 20));
+  const fileOffset = parseInt(body.fileOffset || 0, 10) || 0;
+  const chunkLimit = Math.min(36, Math.max(5, parseInt(body.limit || 35, 10) || 35));
+  const MEDIA_EXT_RE = /\.(jpe?g|jpe|jfif|png|webp|gif|bmp|heic|heif|avif|svg|ico|tiff?|raw|dng|cr2|nef|arw|orf|sr2|mp4|m4v|mov|mkv|avi|webm|wmv|flv|3gp|3g2|mpe?g|ts|mts|m2ts|vob|ogv|rmvb|divx|asf|f4v)$/i;
 
-  // Build list of (driveId, folderId, googleFolderId) buckets that contain image/video files
+  // Build list of (driveId, folderId, googleFolderId) buckets that contain image/video files (all extensions)
   const bucketsMap = new Map();
   const folderMap = new Map((db.folders || []).map(f => [f.id, f]));
   for (const f of (db.files || [])) {
     if (f.trashed || f.destroyed || !f.googleFileId) continue;
     if (driveFilter && f.driveId !== driveFilter) continue;
     const isMedia = (f.mimeType && (f.mimeType.startsWith('image/') || f.mimeType.startsWith('video/'))) ||
-      /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif|mp4|mov|webm|m4v|mkv|avi)$/i.test(f.name || '');
+      MEDIA_EXT_RE.test(f.name || '');
     if (!isMedia) continue;
     const bKey = `${f.driveId || ''}::${f.folderId || 'root'}`;
     if (!bucketsMap.has(bKey)) {
@@ -1517,13 +1524,13 @@ async function hAdminBackfillThumbs(req, env) {
 
   const buckets = Array.from(bucketsMap.values());
   if (folderCursor >= buckets.length) {
-    return J({ ok: true, done: true, totalBuckets: buckets.length, folderIndex: folderCursor, savedCount: 0, skippedCount: 0 });
+    return J({ ok: true, done: true, totalBuckets: buckets.length, folderIndex: folderCursor, nextFileOffset: 0, savedCount: 0, skippedCount: 0 });
   }
 
   const bucket = buckets[folderCursor];
   const drv = (db.drives || []).find(d => d.id === bucket.driveId);
   if (!drv || !drv.encToken) {
-    return J({ ok: true, done: folderCursor + 1 >= buckets.length, nextFolderIndex: folderCursor + 1, totalBuckets: buckets.length, folderName: bucket.folderName, savedCount: 0, skippedCount: bucket.files.length });
+    return J({ ok: true, done: folderCursor + 1 >= buckets.length, nextFolderIndex: folderCursor + 1, nextFileOffset: 0, totalBuckets: buckets.length, folderName: bucket.folderName, savedCount: 0, skippedCount: bucket.files.length });
   }
 
   const thKey = getThumbFolderKey(bucket.driveId, bucket.folderId);
@@ -1531,15 +1538,16 @@ async function hAdminBackfillThumbs(req, env) {
   const existingSet = new Set(Object.keys(existingPack || {}));
   const missingFiles = bucket.files.filter(f => !existingSet.has(f.googleFileId));
 
-  if (!missingFiles.length) {
+  if (!missingFiles.length || fileOffset >= missingFiles.length) {
     return J({
       ok: true,
       done: folderCursor + 1 >= buckets.length,
       nextFolderIndex: folderCursor + 1,
+      nextFileOffset: 0,
       totalBuckets: buckets.length,
       folderName: bucket.folderName,
       savedCount: 0,
-      skippedCount: bucket.files.length,
+      skippedCount: fileOffset === 0 ? existingSet.size : 0,
       remainingInFolder: 0
     });
   }
@@ -1548,17 +1556,17 @@ async function hAdminBackfillThumbs(req, env) {
   try { at = await gAT(env, drv.encToken); }
   catch (e) { at = await gAT(env, drv.encToken, true).catch(() => null); }
   if (!at) {
-    return J({ ok: true, done: folderCursor + 1 >= buckets.length, nextFolderIndex: folderCursor + 1, totalBuckets: buckets.length, folderName: bucket.folderName, savedCount: 0, error: 'Token error for drive ' + drv.name });
+    return J({ ok: true, done: folderCursor + 1 >= buckets.length, nextFolderIndex: folderCursor + 1, nextFileOffset: 0, totalBuckets: buckets.length, folderName: bucket.folderName, savedCount: 0, error: 'Token error for drive ' + drv.name });
   }
 
-  // Fetch thumbnailLinks in 1-2 Google Drive list calls for the folder instead of N individual metadata calls!
+  // Fetch thumbnailLinks in 1-2 Google Drive list calls for the whole folder (never N per-file metadata calls!)
   const linkMap = new Map();
   if (bucket.googleFolderId) {
     let pt = '';
     for (let page = 0; page < 3; page++) {
       const q = encodeURIComponent(`'${bucket.googleFolderId}' in parents and trashed = false`);
       const u = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=nextPageToken,files(id,thumbnailLink,mimeType)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true${pt ? `&pageToken=${pt}` : ''}`;
-      const r = await fetch(u, { headers: { Authorization: `Bearer ${at}` } }).catch(() => ({ ok: false }));
+      const r = await fetch(u, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(8000) }).catch(() => ({ ok: false }));
       if (!r.ok) break;
       const d = await r.json().catch(() => ({}));
       if (d.files) d.files.forEach(gf => { if (gf.thumbnailLink) linkMap.set(gf.id, gf.thumbnailLink); });
@@ -1567,36 +1575,27 @@ async function hAdminBackfillThumbs(req, env) {
     }
   }
 
-  const slice = missingFiles.slice(0, chunkLimit);
+  const slice = missingFiles.slice(fileOffset, fileOffset + chunkLimit);
   const thumbItems = [];
   let failedCount = 0;
 
-  // Fetch up to `slice.length` (max 24) compact =s220 thumbnails safely within subrequest limit!
+  // Fetch up to 35 compact =s200 thumbnails in parallel with 4s timeout per request (well under 50-subrequest limit!)
   await Promise.all(slice.map(async (f) => {
     try {
-      let tLink = linkMap.get(f.googleFileId);
-      if (!tLink) {
-        const mr = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.googleFileId)}?fields=thumbnailLink&supportsAllDrives=true`, {
-          headers: { Authorization: `Bearer ${at}` }
-        }).catch(() => ({ ok: false }));
-        if (mr.ok) {
-          const md = await mr.json().catch(() => ({}));
-          tLink = md.thumbnailLink;
-        }
-      }
+      const tLink = linkMap.get(f.googleFileId);
       if (!tLink) {
         failedCount++;
         return;
       }
-      const compactUrl = tLink.replace(/=s\d+$/, '=s220');
-      let tResp = await fetch(compactUrl, { headers: { Authorization: `Bearer ${at}` } }).catch(() => ({ ok: false }));
-      if (!tResp.ok) tResp = await fetch(compactUrl).catch(() => ({ ok: false }));
+      const compactUrl = tLink.replace(/=s\d+$/, '=s200');
+      let tResp = await fetch(compactUrl, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false }));
+      if (!tResp.ok) tResp = await fetch(compactUrl, { signal: AbortSignal.timeout(4500) }).catch(() => ({ ok: false }));
       if (!tResp.ok) {
         failedCount++;
         return;
       }
       const buf = await tResp.arrayBuffer();
-      if (buf && buf.byteLength > 0 && buf.byteLength <= 32000) {
+      if (buf && buf.byteLength > 0 && buf.byteLength <= 36000) {
         const ct = tResp.headers.get('Content-Type') || 'image/jpeg';
         thumbItems.push({ driveId: bucket.driveId, folderId: bucket.folderId, googleFileId: f.googleFileId, dataUrl: abToDataUrl(buf, ct) });
       } else {
@@ -1610,20 +1609,27 @@ async function hAdminBackfillThumbs(req, env) {
   let savedCount = 0;
   if (thumbItems.length > 0) {
     savedCount = await batchSaveThumbsToUpstash(env, db, thumbItems);
+    if (_lastThumbWriteErr) {
+      return J({
+        error: 'Cloudflare KV write failed (daily 1,000-write limit reached or KV error): ' + _lastThumbWriteErr,
+        kvError: true
+      }, 503);
+    }
   }
 
-  const remainingInFolder = Math.max(0, missingFiles.length - slice.length);
-  const moveNext = remainingInFolder === 0 || (savedCount === 0 && failedCount === slice.length);
+  const nextOffset = fileOffset + slice.length;
+  const finishedFolder = nextOffset >= missingFiles.length;
   return J({
     ok: true,
-    done: moveNext && (folderCursor + 1 >= buckets.length),
-    nextFolderIndex: moveNext ? folderCursor + 1 : folderCursor,
+    done: finishedFolder && (folderCursor + 1 >= buckets.length),
+    nextFolderIndex: finishedFolder ? folderCursor + 1 : folderCursor,
+    nextFileOffset: finishedFolder ? 0 : nextOffset,
     totalBuckets: buckets.length,
     folderName: bucket.folderName,
     savedCount,
     failedCount,
-    skippedCount: existingSet.size,
-    remainingInFolder: moveNext ? 0 : remainingInFolder
+    skippedCount: fileOffset === 0 ? existingSet.size : 0,
+    remainingInFolder: finishedFolder ? 0 : (missingFiles.length - nextOffset)
   });
 }
 
@@ -5593,6 +5599,34 @@ async function hTripAPI(req, env, subpath, method) {
     db.tripData[folderId].tripName = String(newName).trim();
     await uSet(env, 'td:db', db);
     return J({ ok: true, tripName: db.tripData[folderId].tripName });
+  }
+
+  // Edit bill (creator, Darshan, or admin)
+  if (subpath === 'bill/edit' && method === 'POST') {
+    if (!loggedInUser && !adminSes) return J({ error: 'Unauthorized' }, 401);
+    const body = await req.json().catch(() => ({}));
+    const { folderId, billId, title, amount, splitMembers, receiptImage } = body;
+    if (!folderId || !billId || !title || !amount) return J({ error: 'Missing required bill fields' }, 400);
+    const trip = db.tripData[folderId];
+    if (!trip || !trip.bills) return J({ error: 'Trip not found' }, 404);
+    const bill = trip.bills.find(b => b.id === billId);
+    if (!bill) return J({ error: 'Bill not found' }, 404);
+    const isDarshan = loggedInUser && loggedInUser.toLowerCase() === 'darshan';
+    if (!adminSes && !isDarshan && bill.paidBy.toLowerCase() !== (loggedInUser || '').toLowerCase()) {
+      return J({ error: 'You can only edit your own bills' }, 403);
+    }
+    bill.title = String(title).trim();
+    bill.amount = parseFloat(amount);
+    if (Array.isArray(splitMembers) && splitMembers.length > 0) {
+      bill.splitMembers = splitMembers.map(x => String(x).trim().toLowerCase()).filter(Boolean);
+    }
+    if (receiptImage !== undefined) {
+      bill.receiptImage = receiptImage || null;
+    }
+    bill.editedAt = new Date().toISOString();
+    bill.editedBy = loggedInUser || 'admin';
+    await uSet(env, 'td:db', db);
+    return J({ ok: true, bill });
   }
 
   // Delete bill (creator or admin only)

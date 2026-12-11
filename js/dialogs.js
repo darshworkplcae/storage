@@ -136,7 +136,7 @@ async function uploadFiles(fileList, targetFolderId) {
   if (!isAuth && isOpenTarget) {
     var validFiles = files.filter(function (file) {
       var isMedia = (file.type && (file.type.startsWith('image/') || file.type.startsWith('video/'))) ||
-        /\.(jpg|jpeg|png|gif|webp|mp4|mov|mkv|webm|avi)$/i.test(file.name);
+        /\.(jpg|jpeg|jpe|jfif|png|gif|webp|svg|bmp|ico|heic|heif|avif|tiff|tif|raw|dng|cr2|nef|arw|orf|sr2|mp4|mkv|avi|mov|webm|flv|wmv|m4v|3gp|3g2|mpeg|mpg|ts|mts|m2ts|vob|ogv|rmvb|divx|asf|f4v)$/i.test(file.name);
       return isMedia;
     });
     if (validFiles.length < files.length) {
@@ -343,7 +343,7 @@ async function processFolderFiles(files) {
   if (!isAuth && isOpenTarget) {
     files = files.filter(function (file) {
       return (file.type && (file.type.startsWith('image/') || file.type.startsWith('video/'))) ||
-        /\.(jpg|jpeg|png|gif|webp|mp4|mov|mkv|webm|avi)$/i.test(file.name);
+        /\.(jpg|jpeg|jpe|jfif|png|gif|webp|svg|bmp|ico|heic|heif|avif|tiff|tif|raw|dng|cr2|nef|arw|orf|sr2|mp4|mkv|avi|mov|webm|flv|wmv|m4v|3gp|3g2|mpeg|mpg|ts|mts|m2ts|vob|ogv|rmvb|divx|asf|f4v)$/i.test(file.name);
     });
     if (!files.length) {
       toast('No photos or videos found in the selected folder', 'warning');
@@ -840,7 +840,7 @@ async function processFolderFiles(files) {
 async function generateLocalVideoThumbnail(file) {
   return new Promise(function (resolve) {
     if (!file) return resolve(null);
-    var isVid = (file.type && file.type.startsWith('video/')) || /\.(mp4|mov|webm|m4v|mkv|avi)$/i.test(file.name);
+    var isVid = (file.type && file.type.startsWith('video/')) || /\.(mp4|mkv|avi|mov|webm|flv|wmv|m4v|3gp|3g2|mpeg|mpg|ts|mts|m2ts|vob|ogv|rmvb|divx|asf|f4v)$/i.test(file.name);
     if (!isVid) return resolve(null);
     try {
       var video = document.createElement('video');
@@ -906,7 +906,7 @@ async function generateLocalVideoThumbnail(file) {
 async function generateLocalImageThumbnail(file) {
   return new Promise(function (resolve) {
     if (!file) return resolve(null);
-    var isImg = (file.type && file.type.startsWith('image/')) || /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif)$/i.test(file.name);
+    var isImg = (file.type && file.type.startsWith('image/')) || /\.(jpg|jpeg|jpe|jfif|png|gif|webp|svg|bmp|ico|heic|heif|avif|tiff|tif|raw|dng|cr2|nef|arw|orf|sr2)$/i.test(file.name);
     if (!isImg) return resolve(null);
     if (window.createImageBitmap) {
       createImageBitmap(file).then(function (bmp) {
@@ -1054,8 +1054,8 @@ async function fastRunBatchUploads(tasks, opts) {
       if (matchedF && matchedF.googleFolderId) destGoogleFolder = matchedF.googleFolderId;
     }
 
-    var isVid = (file.type && file.type.startsWith('video/')) || /\.(mp4|mov|webm|m4v|mkv|avi)$/i.test(file.name);
-    var isImg = (file.type && file.type.startsWith('image/')) || /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif)$/i.test(file.name);
+    var isVid = (file.type && file.type.startsWith('video/')) || /\.(mp4|mkv|avi|mov|webm|flv|wmv|m4v|3gp|3g2|mpeg|mpg|ts|mts|m2ts|vob|ogv|rmvb|divx|asf|f4v)$/i.test(file.name);
+    var isImg = (file.type && file.type.startsWith('image/')) || /\.(jpg|jpeg|jpe|jfif|png|gif|webp|svg|bmp|ico|heic|heif|avif|tiff|tif|raw|dng|cr2|nef|arw|orf|sr2)$/i.test(file.name);
     var localThumbPromise = isVid ? generateLocalVideoThumbnail(file) : isImg ? generateLocalImageThumbnail(file) : Promise.resolve(null);
 
     var maxRetries = 4;
@@ -1213,8 +1213,8 @@ async function uploadOne(file, targetFolderId, existingTid, targetGoogleFolderId
           if (matchedF && matchedF.googleFolderId) destGoogleFolder = matchedF.googleFolderId;
           else if (destFolder.length > 20 && !destFolder.includes('-')) destGoogleFolder = destFolder;
         }
-        var isVid = (file.type && file.type.startsWith('video/')) || /\.(mp4|mov|webm|m4v|mkv|avi)$/i.test(file.name);
-        var isImg = (file.type && file.type.startsWith('image/')) || /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif)$/i.test(file.name);
+        var isVid = (file.type && file.type.startsWith('video/')) || /\.(mp4|mkv|avi|mov|webm|flv|wmv|m4v|3gp|3g2|mpeg|mpg|ts|mts|m2ts|vob|ogv|rmvb|divx|asf|f4v)$/i.test(file.name);
+        var isImg = (file.type && file.type.startsWith('image/')) || /\.(jpg|jpeg|jpe|jfif|png|gif|webp|svg|bmp|ico|heic|heif|avif|tiff|tif|raw|dng|cr2|nef|arw|orf|sr2)$/i.test(file.name);
         var localThumbPromise = isVid ? generateLocalVideoThumbnail(file) : isImg ? generateLocalImageThumbnail(file) : Promise.resolve(null);
 
         // Step 1: Get Google Drive resumable upload URL from backend
