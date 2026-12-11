@@ -1278,6 +1278,7 @@ async function hDL(req,env,gId){
   respHeaders.set('Access-Control-Expose-Headers','Content-Range,Content-Length,Accept-Ranges');
 
   let cType=(fileObj&&fileObj.mimeType)?fileObj.mimeType:(gResp.headers.get('Content-Type')||'application/octet-stream');
+  if(isInline && /\.mov$/i.test(effectiveName) && (cType==='video/quicktime' || cType==='application/octet-stream')) cType='video/mp4';
   if(cType==='application/octet-stream'&&effectiveName){
     if(/\.(jpe?g)$/i.test(effectiveName)) cType='image/jpeg';
     else if(/\.png$/i.test(effectiveName)) cType='image/png';

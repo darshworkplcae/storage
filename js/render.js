@@ -358,7 +358,11 @@ function renderFilesPage(driveId, folderId){
   if (!window._folderThumbCache) window._folderThumbCache = {};
   const hasPackLoaded = !!window._folderThumbCache[pk];
   const hasMedia = files.some(function(f){ const c = ftCfg(f.name, f.mimeType).cat; return c === 'image' || c === 'video'; });
-  const INITIAL_CHUNK = 48;
+  const subCounts = {};
+  (S.db && S.db.files || []).forEach(function(x){ if(!x.trashed && !x.destroyed && x.folderId) subCounts[x.folderId] = (subCounts[x.folderId]||0) + 1; });
+  (S.db && S.db.folders || []).forEach(function(x){ if(!x.trashed && !x.destroyed && x.parentId) subCounts[x.parentId] = (subCounts[x.parentId]||0) + 1; });
+  window._folderSubCounts = subCounts;
+  const INITIAL_CHUNK = 36;
   const firstFiles = gridView ? files.slice(0, INITIAL_CHUNK) : files;
   const hasMoreFiles = gridView && files.length > INITIAL_CHUNK;
   const html=gridView
@@ -411,7 +415,7 @@ function renderFilesPage(driveId, folderId){
             if (!ent.isIntersecting) continue;
             if (ent.target.id === 'gridScrollSentinel') {
               if (renderCursor < files.length) {
-                var nextSlice = files.slice(renderCursor, renderCursor + 48);
+                var nextSlice = files.slice(renderCursor, renderCursor + 36);
                 renderCursor += nextSlice.length;
                 var sent = document.getElementById('gridScrollSentinel');
                 if (sent) {
@@ -430,7 +434,7 @@ function renderFilesPage(driveId, folderId){
             }
             applyThumbSrc(ent.target);
           }
-        }, { root: scrollRoot, rootMargin: '320px 0px' })
+        }, { root: scrollRoot, rootMargin: '150px 0px' })
       : null;
     window._activeThumbObserver = thumbObserver;
 
@@ -450,7 +454,7 @@ function renderFilesPage(driveId, folderId){
       var rootRect = scrollRoot.getBoundingClientRect();
       pc.querySelectorAll('img[data-deferred-src]:not([data-thumb-loaded="1"])').forEach(function(im) {
         var r = im.getBoundingClientRect();
-        if (r.bottom >= rootRect.top - 320 && r.top <= rootRect.bottom + 320) {
+        if (r.bottom >= rootRect.top - 150 && r.top <= rootRect.bottom + 150) {
           applyThumbSrc(im);
         }
       });
@@ -818,7 +822,7 @@ function folderCard(f){
   const canRename = isAdmin || !S.db || !S.db.policy || S.db.policy.allowUserRename !== false;
   const isAdminOnly = !!f.adminOnly;
   const isCustomAccess = Array.isArray(f.allowedUsers) && f.allowedUsers.length > 0;
-  const subCount = (S.db && S.db.files ? S.db.files.filter(x => x.folderId === f.id && !x.trashed && !x.destroyed && (!x.driveId || x.driveId === f.driveId)).length : 0) + (S.db && S.db.folders ? S.db.folders.filter(x => x.parentId === f.id && !x.trashed && !x.destroyed && (!x.driveId || x.driveId === f.driveId)).length : 0);
+  const subCount = (window._folderSubCounts && window._folderSubCounts[f.id] !== undefined) ? window._folderSubCounts[f.id] : 0;
 
   return `<div class="fg-card folder-card ${isSelected ? 'is-selected' : ''} ${isLocked ? 'is-locked-folder' : ''} ${isAdminOnly ? 'is-admin-only' : ''}" data-item-id="${esc(f.id)}" ondblclick="openFolderTarget('${esc(f.driveId)}','${esc(f.id)}')" onclick="handleFolderCardClick('${esc(f.driveId)}','${esc(f.id)}', event)" title="${esc(f.name)}">
     <div class="card-select-btn ${isSelected ? 'selected' : ''}" onclick="event.stopPropagation(); toggleFileSelect('${esc(f.id)}')" title="Select folder">
@@ -1320,6 +1324,73 @@ async function renderQuotaPage(){
   }
 }
 
+function hydrateMultiFolderThumbs(container, files) {
+  if (!container || !files || !files.length) return;
+  if (!window._folderThumbCache) window._folderThumbCache = {};
+  var buckets = new Map();
+  files.forEach(function(f) {
+    var dId = f.driveId || _driveId || (S.db && S.db.drives && S.db.drives[0] ? S.db.drives[0].id : '');
+    var pk = (dId || '') + ':' + (f.folderId || 'root');
+    if (!window._folderThumbCache[pk] && !buckets.has(pk)) {
+      buckets.set(pk, { driveId: dId, folderId: f.folderId || null, pk: pk });
+    }
+  });
+  var failedPacks = new Set();
+  function applyImg(img) {
+    if (!img || !img.isConnected || img.dataset.thumbLoaded === '1') return;
+    var gid = img.getAttribute('data-gid');
+    var tKey = img.getAttribute('data-thumb-key');
+    var defSrc = img.getAttribute('data-deferred-src');
+    var dId = img.getAttribute('data-drive-id') || '';
+    var fId = img.getAttribute('data-folder-id') || 'root';
+    var pk = dId + ':' + fId;
+    if (!dId && defSrc) {
+      var m = defSrc.match(/driveId=([^&]+)/);
+      if (m) pk = decodeURIComponent(m[1]) + ':' + fId;
+    }
+    var pack = null;
+    if (gid && window._folderThumbCache) {
+      for (var k of Object.keys(window._folderThumbCache)) {
+        if (window._folderThumbCache[k] && window._folderThumbCache[k][gid]) { pack = window._folderThumbCache[k]; break; }
+      }
+    }
+    var srcVal = (pack && gid && pack[gid]) || (tKey ? getCachedThumb(tKey) : null);
+    if (!srcVal && (buckets.size === 0 || failedPacks.has(pk))) srcVal = defSrc;
+    if (srcVal) {
+      img.dataset.thumbLoaded = '1';
+      img.src = srcVal;
+    }
+  }
+  var io = ('IntersectionObserver' in window) ? new IntersectionObserver(function(entries) {
+    entries.forEach(function(ent) {
+      if (ent.isIntersecting) {
+        applyImg(ent.target);
+        if (ent.target.dataset.thumbLoaded === '1') io.unobserve(ent.target);
+      }
+    });
+  }, { root: container, rootMargin: '200px 0px' }) : null;
+  container.querySelectorAll('img[data-deferred-src]').forEach(function(im) {
+    if (io) io.observe(im); else applyImg(im);
+  });
+  if (buckets.size > 0 && typeof apiFetchFolderThumbPack === 'function') {
+    Array.from(buckets.values()).slice(0, 12).forEach(function(b) {
+      apiFetchFolderThumbPack(b.driveId, b.folderId).then(function(res) {
+        window._folderThumbCache[b.pk] = (res && res.thumbs) ? res.thumbs : {};
+        container.querySelectorAll('img[data-deferred-src]:not([data-thumb-loaded="1"])').forEach(applyImg);
+      }).catch(function() {
+        failedPacks.add(b.pk);
+        container.querySelectorAll('img[data-deferred-src]:not([data-thumb-loaded="1"])').forEach(applyImg);
+      });
+    });
+  } else {
+    setTimeout(function() {
+      container.querySelectorAll('img[data-deferred-src]:not([data-thumb-loaded="1"])').forEach(function(im) {
+        if (!im.dataset.thumbLoaded) { im.dataset.thumbLoaded = '1'; im.src = im.getAttribute('data-deferred-src'); }
+      });
+    }, 100);
+  }
+}
+
 // ─── Recent Page ───────────────────────────────────────
 function renderRecentPage(){
   const pc=$('pageContent');if(!pc)return;
@@ -1332,6 +1403,7 @@ function renderRecentPage(){
     <div class="page-hd"><h2>Recent</h2><p>Recently uploaded files</p></div>
     ${files.length?`<div class="file-grid ${S.view||'md'}">${files.map(f=>fileCard(f)).join('')}</div>`:`<div class="empty-state"><div class="empty-icon"><i class="fas fa-clock-rotate-left"></i></div><h3>No files yet</h3></div>`}
   </div>`;
+  if (files.length) hydrateMultiFolderThumbs(pc, files);
 }
 
 // ─── Activity Log ──────────────────────────────────────
@@ -1639,6 +1711,7 @@ function renderStarredPage() {
     <div class="page-hd"><h2><i class="fas fa-star" style="color:#ffcc00"></i> Starred Files</h2><p>Quick access to your favorite files</p></div>
     ${starred.length ? `<div class="file-grid md">${starred.map(f => fileCard(f)).join('')}</div>` : `<div class="empty-state"><div class="empty-icon"><i class="fas fa-star" style="color:#ffcc00"></i></div><h3>No starred files</h3><p>Click the star icon on any file to bookmark it here.</p></div>`}
   </div>`;
+  if (starred.length) hydrateMultiFolderThumbs(pc, starred);
 }
 
 function renderTrashPage() {
@@ -1695,7 +1768,7 @@ function renderTrashPage() {
           return `
             <div class="trash-item ${isSelected ? 'is-selected' : ''}" style="display:flex;align-items:center;gap:.9rem;padding:.85rem 1.1rem;background:${isSelected ? 'rgba(78,134,245,0.08)' : 'var(--bg2)'};border:1px solid ${isSelected ? 'var(--primary)' : 'var(--border)'};border-radius:12px;transition:.15s">
               <input type="checkbox" class="row-select-check" ${isSelected ? 'checked' : ''} onclick="event.stopPropagation(); toggleTrashSelect('${esc(f.id)}')">
-              <div style="font-size:1.5rem;color:${cfg.col};width:34px;text-align:center"><i class="fas ${cfg.icon}"></i></div>
+              ${(cfg.cat==='image'||cfg.cat==='video') ? `<img src="${getFileThumbUrl(f.googleFileId, f.driveId)}" loading="lazy" decoding="async" style="width:40px;height:40px;object-fit:cover;border-radius:8px;flex-shrink:0;background:rgba(255,255,255,0.04)" onerror="this.outerHTML='<div style=\\'font-size:1.4rem;color:${cfg.col};width:40px;text-align:center\\'><i class=\\'fas ${cfg.icon}\\'></i></div>'">` : `<div style="font-size:1.5rem;color:${cfg.col};width:40px;text-align:center"><i class="fas ${cfg.icon}"></i></div>`}
               <div style="flex:1;min-width:0">
                 <div style="font-weight:600;font-size:.92rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(f.name)}</div>
                 <div style="font-size:.76rem;color:var(--text3);margin-top:2px">

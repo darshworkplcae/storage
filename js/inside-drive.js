@@ -610,17 +610,25 @@
 
     if (cfg.cat === 'video' && useCloud) {
       var wrap = document.getElementById('rawCloudFrameWrap');
+      var rawInjected = false;
       var injectFrame = function() {
-        if (!document.body.contains(ov) || !wrap || !wrap.isConnected) return;
+        if (rawInjected || !document.body.contains(ov) || !wrap || !wrap.isConnected) return;
+        rawInjected = true;
         wrap.innerHTML = `<iframe src="${gPreviewUrl}" onload="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';" style="width:100%;height:100%;border:none" allow="autoplay; encrypted-media" allowfullscreen></iframe>`;
+        setTimeout(function() {
+          var s = document.getElementById('mediaLoadingSpinner');
+          if (s) s.style.display = 'none';
+        }, 1800);
       };
       if (window._madePublicCache.has(fileId)) {
         injectFrame();
       } else if (typeof apiMakeFilePublic === 'function') {
-        apiMakeFilePublic(fileId, activeDriveId).then(function(r) {
-          if (r && r.ok) window._madePublicCache.add(fileId);
-          injectFrame();
-        }).catch(injectFrame);
+        Promise.race([
+          apiMakeFilePublic(fileId, activeDriveId).then(function(r) {
+            if (r && r.ok) window._madePublicCache.add(fileId);
+          }).catch(function(){}),
+          new Promise(function(r) { setTimeout(r, 1400); })
+        ]).then(injectFrame);
       } else {
         injectFrame();
       }
@@ -636,7 +644,7 @@
             if (fb) fb.style.display = 'block';
           }
         }
-      }, 5500);
+      }, 4000);
     }
   };
 })();

@@ -2272,7 +2272,10 @@ async function openMedia(fileLocalId) {
 
   var _isSafariBrowser = /^((?!chrome|android|crios|fxios|edgios).)*safari/i.test(navigator.userAgent || '');
   function prefersCloudPlayer(file) {
-    return !_isSafariBrowser && /\.(mov|mkv|avi|wmv|flv|3gp|3g2|m2ts|ts|vob|rmvb|divx|asf|f4v)$/i.test((file && file.name) || '');
+    if (_isSafariBrowser) return false;
+    var name = (file && file.name) || '';
+    var sz = (file && file.size) || 0;
+    return /\.(mov|mkv|avi|wmv|flv|3gp|3g2|m2ts|ts|vob|rmvb|divx|asf|f4v)$/i.test(name) || sz > 35000000;
   }
   if (!window._madePublicCache) window._madePublicCache = new Set();
 
@@ -2357,8 +2360,8 @@ async function openMedia(fileLocalId) {
 
     var streamToggleBtnHtml = '';
     if (cfg.cat === 'video') {
-      streamToggleBtnHtml = '<button class="btn-ghost xs" id="mediaFastStreamBtn" onclick="window._toggleFastStream()" style="color:#00e5ff;border:1px solid rgba(0,229,255,0.35);border-radius:20px;padding:3px 10px;font-size:0.75rem;cursor:pointer;display:inline-flex;align-items:center;gap:5px" title="Switch between Direct Stream and Google Cloud Player">' +
-        (_useCloudStreamForCurrent ? '<i class="fas fa-film" style="color:#ffd60a"></i> Direct Stream' : '<i class="fas fa-bolt"></i> Cloud Player') +
+      streamToggleBtnHtml = '<button class="btn-ghost xs" id="mediaFastStreamBtn" onclick="window._toggleFastStream()" style="color:#00e5ff;border:1px solid rgba(0,229,255,0.35);border-radius:20px;padding:3px 10px;font-size:0.75rem;cursor:pointer;display:inline-flex;align-items:center;gap:5px" title="Switch between Fast Low/Auto Quality Player and OG Direct Quality">' +
+        (_useCloudStreamForCurrent ? '<i class="fas fa-film" style="color:#ffd60a"></i> OG Quality' : '<i class="fas fa-bolt"></i> Fast Auto Quality') +
         '</button>';
     }
 
@@ -2374,15 +2377,21 @@ async function openMedia(fileLocalId) {
         (canDownload ? '<a href="' + dlUrl + '" class="btn-primary sm" download><i class="fas fa-download mr-1"></i> Download Photo</a>' : '') +
         '</div>';
     } else if (cfg.cat === 'video') {
+      var videoBottomBar = '<div style="margin-top:10px;font-size:0.75rem;color:var(--text3);display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:center;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);padding:6px 12px;border-radius:20px">' +
+        '<span style="opacity:.8">Quality:</span>' +
+        '<button onclick="if(!' + _useCloudStreamForCurrent + ')window._toggleFastStream()" class="' + (_useCloudStreamForCurrent ? 'btn-primary xs' : 'btn-ghost xs') + '" style="border-radius:14px;font-size:0.72rem;' + (_useCloudStreamForCurrent ? 'background:linear-gradient(135deg,#00a6fb,#0077b6);color:#fff' : 'color:#00e5ff') + '"><i class="fas fa-bolt mr-1"></i> Fast Auto / Low</button>' +
+        '<button onclick="if(' + _useCloudStreamForCurrent + ')window._toggleFastStream()" class="' + (!_useCloudStreamForCurrent ? 'btn-primary xs' : 'btn-ghost xs') + '" style="border-radius:14px;font-size:0.72rem;' + (!_useCloudStreamForCurrent ? 'background:#c96b32;color:#fff' : 'color:#ffd60a') + '"><i class="fas fa-film mr-1"></i> OG Quality (' + formatBytes(curFile.size || 0) + ')</button>' +
+        '<a href="' + gPreviewUrl.replace('/preview', '/view') + '" target="_blank" rel="noopener" class="btn-ghost xs" style="color:#30d158;border-radius:14px;font-size:0.72rem" title="Open directly in Google Drive (best if Incognito blocks embed)"><i class="fas fa-arrow-up-right-from-square mr-1"></i> Drive Tab</a>' +
+        (canDownload ? '<a href="' + dlUrl + '" class="btn-ghost xs" download style="border-radius:14px;font-size:0.72rem"><i class="fas fa-download mr-1"></i> Download</a>' : '') +
+        '</div>';
+
       if (_useCloudStreamForCurrent) {
         bodyContent = '<div class="media-video-container" style="position:relative;width:100%;max-width:1000px;display:flex;flex-direction:column;align-items:center;justify-content:center">' +
-          '<div id="cloudPlayerFrameWrap" style="width:100%;height:72vh;border-radius:12px;overflow:hidden;background:#000;display:flex;align-items:center;justify-content:center">' +
-          '<span style="color:var(--text3);font-size:0.82rem"><i class="fas fa-circle-notch fa-spin mr-1"></i> Opening Google Cloud Player (HEVC/MOV)…</span>' +
+          '<div id="cloudPlayerFrameWrap" style="width:100%;height:70vh;border-radius:12px;overflow:hidden;background:#000;display:flex;align-items:center;justify-content:center">' +
+          '<span style="color:var(--text3);font-size:0.82rem"><i class="fas fa-circle-notch fa-spin mr-1"></i> Starting Drive Fast Player…</span>' +
           '</div>' +
-          '<div style="margin-top:10px;font-size:0.75rem;color:var(--text3);display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center">' +
-          '<span>Want direct raw stream?</span> <button onclick="window._toggleFastStream()" class="btn-ghost xs" style="color:#00e5ff"><i class="fas fa-play mr-1"></i> Switch to Direct Video Stream</button>' +
-          (canDownload ? '<a href="' + dlUrl + '" class="btn-ghost xs" download><i class="fas fa-download mr-1"></i> Download Video</a>' : '') +
-          '</div></div>';
+          videoBottomBar +
+          '</div>';
       } else {
         var vidPosterAttr = cachedThumb ? (' poster="' + cachedThumb + '"') : '';
         bodyContent = '<div class="media-video-container" style="position:relative;width:100%;max-width:1000px;display:flex;flex-direction:column;align-items:center;justify-content:center">' +
@@ -2392,17 +2401,11 @@ async function openMedia(fileLocalId) {
           'oncanplay="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" ' +
           'onplaying="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" ' +
           'onerror="window._handleVideoError()"></video>' +
-          '<div id="videoErrorFallback" style="display:none;margin-top:12px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:12px;padding:14px 20px;text-align:center;max-width:500px">' +
-          '<div style="font-size:0.86rem;color:var(--text1);font-weight:600;margin-bottom:6px"><i class="fas fa-circle-info" style="color:#ffd60a;margin-right:6px"></i>Video slow or codec unsupported (.MOV / HEVC)</div>' +
-          '<p style="font-size:0.78rem;color:var(--text3);margin-bottom:12px">Desktop Chrome may not decode iPhone HEVC (.MOV) natively. Switch to Google Cloud Player (transcodes automatically) or download.</p>' +
-          '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">' +
-          '<button onclick="window._toggleFastStream()" class="btn-primary sm" style="background:linear-gradient(135deg,#00a6fb,#0077b6)"><i class="fas fa-bolt mr-1"></i> Switch to Cloud Player</button>' +
-          (canDownload ? '<a href="' + dlUrl + '" class="btn-ghost sm" download><i class="fas fa-download mr-1"></i> Download Video</a>' : '') +
+          '<div id="videoErrorFallback" style="display:none;margin-top:10px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:12px;padding:12px 18px;text-align:center;max-width:480px">' +
+          '<div style="font-size:0.84rem;color:var(--text1);font-weight:600;margin-bottom:4px"><i class="fas fa-circle-info" style="color:#ffd60a;margin-right:6px"></i>Video slow or codec unsupported (.MOV / HEVC)</div>' +
+          '<p style="font-size:0.76rem;color:var(--text3);margin-bottom:10px">Switch to Fast Auto / Low Quality below or open in Drive Tab.</p>' +
           '</div>' +
-          '</div>' +
-          '<div style="margin-top:8px;font-size:0.75rem;color:var(--text3);display:flex;align-items:center;gap:6px">' +
-          '<span>Preview issue?</span> <a href="javascript:void(0)" onclick="window._toggleFastStream()" style="color:#00e5ff;text-decoration:underline">Try Google Cloud Player</a>' +
-          '</div>' +
+          videoBottomBar +
           '</div>';
       }
     } else if (cfg.cat === 'audio') {
@@ -2453,26 +2456,34 @@ async function openMedia(fileLocalId) {
       nextBtnHtml +
       '</div>';
 
-    // If loading Google Cloud Player (video) or external Google Doc preview, ensure public reader access first so Google never shows "You need access"!
+    // If loading Google Cloud Player (video) or external Google Doc preview, ensure public reader access with 1.4s race & never leave spinner stuck!
     if ((cfg.cat === 'video' && _useCloudStreamForCurrent) || (isDoc && !isPdf)) {
       var wrap = document.getElementById('cloudPlayerFrameWrap');
+      var injected = false;
       var injectFrame = function() {
-        if (!document.body.contains(ov) || !wrap || !wrap.isConnected) return;
+        if (injected || !document.body.contains(ov) || !wrap || !wrap.isConnected) return;
+        injected = true;
         wrap.innerHTML = '<iframe id="mediaIframePlayer" src="' + gPreviewUrl + '" onload="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" style="width:100%;height:100%;border:none;border-radius:12px" allow="autoplay; encrypted-media" allowfullscreen></iframe>';
+        setTimeout(function() {
+          var s = document.getElementById('mediaLoadingSpinner');
+          if (s) s.style.display = 'none';
+        }, 1800);
       };
       if (window._madePublicCache.has(curFile.googleFileId)) {
         injectFrame();
       } else if (typeof apiMakeFilePublic === 'function') {
-        apiMakeFilePublic(curFile.googleFileId, driveId).then(function(r) {
-          if (r && r.ok) window._madePublicCache.add(curFile.googleFileId);
-          injectFrame();
-        }).catch(injectFrame);
+        Promise.race([
+          apiMakeFilePublic(curFile.googleFileId, driveId).then(function(r) {
+            if (r && r.ok) window._madePublicCache.add(curFile.googleFileId);
+          }).catch(function(){}),
+          new Promise(function(r) { setTimeout(r, 1400); })
+        ]).then(injectFrame);
       } else {
         injectFrame();
       }
     }
 
-    // Video safety timeout: never leave #mediaLoadingSpinner blocking controls if HEVC/.MOV takes >5.5s
+    // Video safety timeout: never leave #mediaLoadingSpinner blocking controls
     if (cfg.cat === 'video' && !_useCloudStreamForCurrent) {
       _videoStallTimer = setTimeout(function() {
         var s = document.getElementById('mediaLoadingSpinner');
@@ -2484,7 +2495,7 @@ async function openMedia(fileLocalId) {
             if (fb) fb.style.display = 'block';
           }
         }
-      }, 5500);
+      }, 4000);
     }
   }
 

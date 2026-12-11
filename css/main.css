@@ -283,7 +283,6 @@ select.inp{cursor:pointer;}
   display:flex;flex-direction:column;align-items:center;gap:.45rem;
   text-align:center;position:relative;user-select:none;
   width:100%;box-sizing:border-box;
-  content-visibility:auto;contain-intrinsic-size:160px 185px;
 }
 .fg-card.folder-card{
   min-height:170px;
@@ -873,22 +872,16 @@ body {
   border: 1px solid var(--glass-border) !important;
   border-radius: 16px !important;
   padding: 1.1rem 0.9rem 0.9rem !important;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  box-shadow: none;
   transition: transform 0.14s ease, border-color 0.14s ease !important;
   contain: layout style paint;
   position: relative;
   overflow: hidden;
 }
-.fg-card::before {
-  content: '';
-  position: absolute;
-  top: 0; left: 0; right: 0; height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.15), transparent);
-}
+/* ::before removed for 60fps scroll */
 .fg-card:hover {
-  transform: translateY(-5px) scale(1.02) !important;
+  transform: translateY(-2px) !important;
   border-color: var(--glass-border-hover) !important;
-  box-shadow: 0 16px 36px -8px rgba(0, 0, 0, 0.7), 0 0 20px -4px var(--glow-primary) !important;
 }
 .fg-icon {
   filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.4));

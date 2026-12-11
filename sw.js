@@ -1,23 +1,23 @@
 // TeleDrive Service Worker - Background Upload & Notification Manager
-const CACHE_NAME = 'teledrive-v20261212_sec';
+const CACHE_NAME = 'teledrive-v20261212_vid';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
   '/manifest.json',
   '/favicon.svg',
   '/css/main.css',
-  '/js/config.js?v=20261212_sec',
-  '/js/state.js?v=20261212_sec',
-  '/js/utils.js?v=20261212_sec',
-  '/js/api.js?v=20261212_sec',
-  '/js/db.js?v=20261212_sec',
-  '/js/router.js?v=20261212_sec',
-  '/js/render.js?v=20261212_sec',
-  '/js/dialogs.js?v=20261212_sec',
-  '/js/admin.js?v=20261212_sec',
-  '/js/inside-drive.js?v=20261212_sec',
-  '/js/mobile-bg.js?v=20261212_sec',
-  '/js/main.js?v=20261212_sec'
+  '/js/config.js?v=20261212_vid',
+  '/js/state.js?v=20261212_vid',
+  '/js/utils.js?v=20261212_vid',
+  '/js/api.js?v=20261212_vid',
+  '/js/db.js?v=20261212_vid',
+  '/js/router.js?v=20261212_vid',
+  '/js/render.js?v=20261212_vid',
+  '/js/dialogs.js?v=20261212_vid',
+  '/js/admin.js?v=20261212_vid',
+  '/js/inside-drive.js?v=20261212_vid',
+  '/js/mobile-bg.js?v=20261212_vid',
+  '/js/main.js?v=20261212_vid'
 ];
 
 self.addEventListener('install', function(event) {
