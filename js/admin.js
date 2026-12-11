@@ -1230,10 +1230,11 @@ async function startBackfillAllThumbs(driveFilter, silent) {
           break;
         }
         retries++;
-        if (retries <= 4) {
-          chunkLimit = Math.max(8, Math.floor(chunkLimit * 0.6));
-          if (txt) txt.textContent = 'Folder ' + (folderIndex + 1) + ' retrying smaller batch (' + chunkLimit + '/req · attempt ' + retries + '/4)… Cached: ' + totalSaved;
-          await new Promise(function(r) { setTimeout(r, 750 * retries); });
+        if (retries <= 6) {
+          chunkLimit = Math.max(8, Math.floor(chunkLimit * 0.65));
+          var waitMs = Math.min(15000, 1500 * retries);
+          if (txt) txt.textContent = 'Folder ' + (folderIndex + 1) + ' cooling down (' + Math.round(waitMs/1000) + 's · attempt ' + retries + '/6)… Cached: ' + totalSaved;
+          await new Promise(function(r) { setTimeout(r, waitMs); });
           continue;
         }
         var stopErr = (res && res.error) ? res.error : 'Network timeout';
@@ -1268,6 +1269,7 @@ async function startBackfillAllThumbs(driveFilter, silent) {
       done = !!res.done;
       folderIndex = curIdx;
       fileOffset = nextOffset;
+      if (!done) await new Promise(function(r) { setTimeout(r, 180); });
     }
     if (done) {
       if (!silent || totalSaved > 0) {

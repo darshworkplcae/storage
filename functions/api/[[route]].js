@@ -87,7 +87,11 @@ function sanitizeDBFolders(db) {
   return false;
 }
 
-async function uGet(env,key){
+let _memDBCacheFetchedAt = 0;
+async function uGet(env,key,allowWarmMem){
+  if (allowWarmMem && key === 'td:db' && _memDBCache && (Date.now() - _memDBCacheFetchedAt) < 15000) {
+    return _memDBCache;
+  }
   const kv=getKV(env);
   if(kv){
     try{
@@ -132,6 +136,7 @@ async function uGet(env,key){
             }
             _memDBCache = p;
             _memDBCacheVer = kvVer;
+            _memDBCacheFetchedAt = Date.now();
           }
           return p;
         }catch(e){return raw;}
@@ -174,6 +179,7 @@ async function uSet(env,key,val,ttl){
       _memDBCacheVer = val._dbVer;
     }
     _memDBCache = val;
+    _memDBCacheFetchedAt = Date.now();
     try {
       caches.default.put('https://tobichan.pages.dev/api/__internal_db_cache__', new Response(JSON.stringify(val), {
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=86400, s-maxage=86400' }
@@ -1141,7 +1147,7 @@ async function hDL(req,env,gId){
     }
   }
   if(!ses) ses=await vSes(req,env,null);
-  const db=await uGet(env,'td:db');
+  const db=await uGet(env,'td:db',true);
   const fileObj=(db&&db.files||[]).find(f=>f.googleFileId===gId);
 
   // Security checks: file-level and parent/ancestor folder visibility
@@ -1287,20 +1293,37 @@ function getThumbFolderKey(driveId, folderId) {
   return folderId ? `td:th:${folderId}` : `td:th:root_${driveId || 'default'}`;
 }
 
+const KV_SHARD_MAX_ITEMS = 100;
 async function readFolderThumbPack(env, db, thKey) {
   if (_memFolderPackCache.has(thKey)) {
     return _memFolderPackCache.get(thKey);
   }
+  const merged = {};
+  let hasAny = false;
   const kv = getKV(env);
   if (kv) {
     try {
-      const pack = await kv.get(thKey, 'json');
-      if (pack && typeof pack === 'object') {
-        if (_memFolderPackCache.size > 20) {
-          _memFolderPackCache.delete(_memFolderPackCache.keys().next().value);
+      const [base, meta] = await Promise.all([
+        kv.get(thKey, 'json').catch(() => null),
+        kv.get(`${thKey}:meta`, 'json').catch(() => null)
+      ]);
+      if (base && typeof base === 'object') {
+        hasAny = true;
+        for (const [k, v] of Object.entries(base)) {
+          if (k !== '__sc') merged[k] = v;
         }
-        _memFolderPackCache.set(thKey, pack);
-        return pack;
+      }
+      const sc = Math.max(parseInt(meta && meta.sc || 0, 10) || 0, parseInt(base && base.__sc || 0, 10) || 0);
+      if (sc > 0) {
+        const shardPacks = await Promise.all(
+          Array.from({ length: sc }, (_, idx) => kv.get(`${thKey}:p${idx + 1}`, 'json').catch(() => null))
+        );
+        for (const sp of shardPacks) {
+          if (sp && typeof sp === 'object') {
+            hasAny = true;
+            for (const [k, v] of Object.entries(sp)) merged[k] = v;
+          }
+        }
       }
     } catch (e) {}
   }
@@ -1308,13 +1331,18 @@ async function readFolderThumbPack(env, db, thKey) {
   if (url && tok) {
     const res = await upsCmd(env, db, ['HGETALL', thKey]);
     if (res && Array.isArray(res.result) && res.result.length) {
-      const pack = {};
+      hasAny = true;
       for (let i = 0; i + 1 < res.result.length; i += 2) {
-        pack[res.result[i]] = res.result[i + 1];
+        if (!merged[res.result[i]]) merged[res.result[i]] = res.result[i + 1];
       }
-      _memFolderPackCache.set(thKey, pack);
-      return pack;
     }
+  }
+  if (hasAny) {
+    if (_memFolderPackCache.size > 20) {
+      _memFolderPackCache.delete(_memFolderPackCache.keys().next().value);
+    }
+    _memFolderPackCache.set(thKey, merged);
+    return merged;
   }
   return {};
 }
@@ -1413,33 +1441,68 @@ async function batchSaveThumbsToUpstash(env, db, items) {
 
   for (const [thKey, entries] of groups.entries()) {
     if (!entries.length) continue;
-    // 1. Packed Write to Cloudflare KV (1 GB Free, 1 KV write per folder batch!)
+    let kvWrote = false;
+    // 1. Sharded Write to Cloudflare KV (max 100 thumbs per shard -> <1ms CPU, never rewrites large base!)
     if (kv) {
       try {
-        const existing = await readFolderThumbPack(env, db, thKey);
-        const merged = { ...(existing || {}) };
-        for (const e of entries) merged[e.gId] = e.dataUrl;
-        const jsonStr = JSON.stringify(merged);
-        if (jsonStr.length < 22 * 1024 * 1024) {
-          await kv.put(thKey, jsonStr);
-          _memFolderPackCache.set(thKey, merged);
+        const meta = await kv.get(`${thKey}:meta`, 'json').catch(() => null);
+        let sc = parseInt(meta && meta.sc || 0, 10) || 0;
+        if (sc === 0) {
+          const base = (await kv.get(thKey, 'json').catch(() => null)) || {};
+          const baseCount = Object.keys(base).filter(k => k !== '__sc').length;
+          if (baseCount + entries.length <= KV_SHARD_MAX_ITEMS) {
+            for (const e of entries) base[e.gId] = e.dataUrl;
+            await kv.put(thKey, JSON.stringify(base));
+            kvWrote = true;
+          } else {
+            // Leave existing base key untouched so huge legacy folders never hit 10ms JSON.stringify CPU limit!
+            const shardObj = {};
+            for (const e of entries) shardObj[e.gId] = e.dataUrl;
+            await kv.put(`${thKey}:p1`, JSON.stringify(shardObj));
+            await kv.put(`${thKey}:meta`, JSON.stringify({ sc: 1 }));
+            kvWrote = true;
+          }
+        } else {
+          const curShardKey = `${thKey}:p${sc}`;
+          const tail = (await kv.get(curShardKey, 'json').catch(() => null)) || {};
+          if (Object.keys(tail).length + entries.length <= KV_SHARD_MAX_ITEMS) {
+            for (const e of entries) tail[e.gId] = e.dataUrl;
+            await kv.put(curShardKey, JSON.stringify(tail));
+            kvWrote = true;
+          } else {
+            sc++;
+            const newShard = {};
+            for (const e of entries) newShard[e.gId] = e.dataUrl;
+            await kv.put(`${thKey}:p${sc}`, JSON.stringify(newShard));
+            await kv.put(`${thKey}:meta`, JSON.stringify({ sc }));
+            kvWrote = true;
+          }
+        }
+        if (kvWrote) {
+          const cached = _memFolderPackCache.get(thKey) || {};
+          for (const e of entries) cached[e.gId] = e.dataUrl;
+          _memFolderPackCache.set(thKey, cached);
           saved += entries.length;
         }
       } catch (e) {
         _lastThumbWriteErr = e.message || String(e);
       }
     }
-    // 2. Optional Upstash Redis mirror if configured
+    // 2. Upstash Redis automatic failover (if KV hit write limit/failed) OR async mirror
     if (url && tok) {
       const kvPairs = [];
       entries.forEach(e => kvPairs.push(e.gId, e.dataUrl));
-      if (kv) {
+      if (kvWrote) {
         const mp = upsCmd(env, db, ['HSET', thKey, ...kvPairs]).catch(() => {});
         try { if (_globalCtx && typeof _globalCtx.waitUntil === 'function') _globalCtx.waitUntil(mp); } catch(e) {}
       } else {
         const res = await upsCmd(env, db, ['HSET', thKey, ...kvPairs]);
-        if (!res.error) saved += entries.length;
-        else _lastThumbWriteErr = res.error;
+        if (!res.error) {
+          _lastThumbWriteErr = null;
+          saved += entries.length;
+        } else if (!_lastThumbWriteErr) {
+          _lastThumbWriteErr = res.error;
+        }
       }
     }
   }
@@ -1461,7 +1524,7 @@ async function hGetThumbPack(req, env) {
     }
   }
   if (!ses) ses = await vSes(req, env, null);
-  const db = await uGet(env, 'td:db');
+  const db = await uGet(env, 'td:db', true);
   if (!db) return J({ thumbs: {} });
 
   if (folderId && isFolderAccessDenied(folderId, db, ses)) {
@@ -1507,7 +1570,7 @@ async function hAdminUpstashConfig(req, env) {
     if (kv) {
       try {
         const listed = await kv.list({ prefix: 'td:th:', limit: 500 });
-        kvPackCount = (listed && listed.keys) ? listed.keys.length : 0;
+        kvPackCount = (listed && listed.keys) ? listed.keys.filter(k => !/:(p\d+|meta)$/.test(k.name)).length : 0;
       } catch (e) {}
     }
     const creds = getThumbCreds(env, db);
@@ -1537,7 +1600,7 @@ async function hAdminUpstashConfig(req, env) {
 
 async function hAdminBackfillThumbs(req, env) {
   if (!await vSes(req, env, 'admin')) return J({ error: 'Admin only' }, 401);
-  const db = await uGet(env, 'td:db');
+  const db = await uGet(env, 'td:db', true);
   if (!db) return J({ error: 'DB error' }, 500);
   const kv = getKV(env);
   const creds = getThumbCreds(env, db);
