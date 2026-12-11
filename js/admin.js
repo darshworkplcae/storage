@@ -1124,7 +1124,7 @@ async function loadAdminUpstashStatus() {
     if (res && res.ok) {
       badge.style.background = 'rgba(48,209,88,0.18)';
       badge.style.color = '#30d158';
-      var lbl = (res.kvActive ? 'KV Active (' + (res.kvPackCount || 0) + ' folders)' : '') + (res.upstashOk ? (res.kvActive ? ' + Upstash' : 'Upstash (' + (res.dbsize || 0) + ' keys)') : '');
+      var parts = []; if (res.r2Active) parts.push('R2 Active (' + (res.r2PackCount || 0) + ' folders)'); if (res.kvActive) parts.push('KV (' + (res.kvPackCount || 0) + ')'); if (res.upstashOk) parts.push('Upstash (' + (res.dbsize || 0) + ')'); var lbl = parts.join(' + ');
       badge.innerHTML = '<i class="fas fa-check-circle"></i> ' + (lbl || 'Connected');
     } else {
       badge.style.background = 'rgba(255,69,58,0.18)';

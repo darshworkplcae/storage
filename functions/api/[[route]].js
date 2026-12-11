@@ -18,6 +18,7 @@ let _gdriveDbFileId = '1io5JlFLOzrB2J8UoVIYjGVeRMh3jqNFn';
 const _memSesCache = new Map();
 const _memThumbCache = new Map();
 function getKV(env){return env.TELEDRIVE_KV||env.KV||env.STORAGE||env.DB_KV||null;}
+function getR2(env){return env.THUMBS_R2||env.TELEDRIVE_R2||env.R2||env.THUMBS_BUCKET||null;}
 
 async function makeSignedToken(roleOrUserId, secret) {
   const ts = Date.now().toString(36);
@@ -1300,6 +1301,34 @@ async function readFolderThumbPack(env, db, thKey) {
   }
   const merged = {};
   let hasAny = false;
+  const r2 = getR2(env);
+  if (r2) {
+    try {
+      const r2Key = `thumbs/${thKey}`;
+      const [baseObj, metaObj] = await Promise.all([
+        r2.get(r2Key).then(o => o ? o.json() : null).catch(() => null),
+        r2.get(`${r2Key}:meta`).then(o => o ? o.json() : null).catch(() => null)
+      ]);
+      if (baseObj && typeof baseObj === 'object') {
+        hasAny = true;
+        for (const [k, v] of Object.entries(baseObj)) {
+          if (k !== '__sc') merged[k] = v;
+        }
+      }
+      const scR2 = Math.max(parseInt(metaObj && metaObj.sc || 0, 10) || 0, parseInt(baseObj && baseObj.__sc || 0, 10) || 0);
+      if (scR2 > 0) {
+        const r2Shards = await Promise.all(
+          Array.from({ length: scR2 }, (_, idx) => r2.get(`${r2Key}:p${idx + 1}`).then(o => o ? o.json() : null).catch(() => null))
+        );
+        for (const sp of r2Shards) {
+          if (sp && typeof sp === 'object') {
+            hasAny = true;
+            for (const [k, v] of Object.entries(sp)) merged[k] = v;
+          }
+        }
+      }
+    } catch (e) {}
+  }
   const kv = getKV(env);
   if (kv) {
     try {
@@ -1436,14 +1465,64 @@ async function batchSaveThumbsToUpstash(env, db, items) {
   }
 
   let saved = 0;
+  const r2 = getR2(env);
   const kv = getKV(env);
   const { url, tok } = getThumbCreds(env, db);
 
   for (const [thKey, entries] of groups.entries()) {
     if (!entries.length) continue;
-    let kvWrote = false;
-    // 1. Sharded Write to Cloudflare KV (max 100 thumbs per shard -> <1ms CPU, never rewrites large base!)
-    if (kv) {
+    let primaryWrote = false;
+
+    // 0. Cloudflare R2 Primary for Thumbnails (10GB free, 1M writes/month — zero KV writes burned!)
+    if (r2) {
+      try {
+        const r2Key = `thumbs/${thKey}`;
+        const meta = await r2.get(`${r2Key}:meta`).then(o => o ? o.json() : null).catch(() => null);
+        let sc = parseInt(meta && meta.sc || 0, 10) || 0;
+        if (sc === 0) {
+          const base = (await r2.get(r2Key).then(o => o ? o.json() : null).catch(() => null)) || {};
+          const baseCount = Object.keys(base).filter(k => k !== '__sc').length;
+          if (baseCount + entries.length <= 150) {
+            for (const e of entries) base[e.gId] = e.dataUrl;
+            await r2.put(r2Key, JSON.stringify(base), { httpMetadata: { contentType: 'application/json' } });
+            primaryWrote = true;
+          } else {
+            const shardObj = {};
+            for (const e of entries) shardObj[e.gId] = e.dataUrl;
+            await r2.put(`${r2Key}:p1`, JSON.stringify(shardObj), { httpMetadata: { contentType: 'application/json' } });
+            await r2.put(`${r2Key}:meta`, JSON.stringify({ sc: 1 }), { httpMetadata: { contentType: 'application/json' } });
+            primaryWrote = true;
+          }
+        } else {
+          const curShardKey = `${r2Key}:p${sc}`;
+          const tail = (await r2.get(curShardKey).then(o => o ? o.json() : null).catch(() => null)) || {};
+          if (Object.keys(tail).length + entries.length <= 150) {
+            for (const e of entries) tail[e.gId] = e.dataUrl;
+            await r2.put(curShardKey, JSON.stringify(tail), { httpMetadata: { contentType: 'application/json' } });
+            primaryWrote = true;
+          } else {
+            sc++;
+            const newShard = {};
+            for (const e of entries) newShard[e.gId] = e.dataUrl;
+            await r2.put(`${r2Key}:p${sc}`, JSON.stringify(newShard), { httpMetadata: { contentType: 'application/json' } });
+            await r2.put(`${r2Key}:meta`, JSON.stringify({ sc }), { httpMetadata: { contentType: 'application/json' } });
+            primaryWrote = true;
+          }
+        }
+        if (primaryWrote) {
+          const cached = _memFolderPackCache.get(thKey) || {};
+          for (const e of entries) cached[e.gId] = e.dataUrl;
+          _memFolderPackCache.set(thKey, cached);
+          saved += entries.length;
+        }
+      } catch (e) {
+        _lastThumbWriteErr = e.message || String(e);
+      }
+    }
+
+    let kvWrote = primaryWrote;
+    // 1. Sharded Write to Cloudflare KV (only when R2 is not bound)
+    if (!primaryWrote && kv) {
       try {
         const meta = await kv.get(`${thKey}:meta`, 'json').catch(() => null);
         let sc = parseInt(meta && meta.sc || 0, 10) || 0;
@@ -1564,9 +1643,17 @@ async function hAdminUpstashConfig(req, env) {
   if (!await vSes(req, env, 'admin')) return J({ error: 'Admin only' }, 401);
   const db = await uGet(env, 'td:db');
   if (!db) return J({ error: 'DB error' }, 500);
+  const r2 = getR2(env);
   const kv = getKV(env);
   if (req.method === 'GET') {
     let kvPackCount = 0;
+    let r2PackCount = 0;
+    if (r2) {
+      try {
+        const listedR2 = await r2.list({ prefix: 'thumbs/td:th:', limit: 500 });
+        r2PackCount = (listedR2 && listedR2.objects) ? listedR2.objects.filter(o => !/:(p\d+|meta)$/.test(o.key)).length : 0;
+      } catch (e) {}
+    }
     if (kv) {
       try {
         const listed = await kv.list({ prefix: 'td:th:', limit: 500 });
@@ -1577,7 +1664,9 @@ async function hAdminUpstashConfig(req, env) {
     const ping = creds.url ? await upsCmd(env, db, ['PING']) : { error: 'Not set' };
     const dbsize = (!ping.error && creds.url) ? await upsCmd(env, db, ['DBSIZE']) : null;
     return J({
-      ok: !!kv || !ping.error,
+      ok: !!r2 || !!kv || !ping.error,
+      r2Active: !!r2,
+      r2PackCount,
       kvActive: !!kv,
       kvPackCount,
       upstashOk: !ping.error,
@@ -1602,9 +1691,10 @@ async function hAdminBackfillThumbs(req, env) {
   if (!await vSes(req, env, 'admin')) return J({ error: 'Admin only' }, 401);
   const db = await uGet(env, 'td:db', true);
   if (!db) return J({ error: 'DB error' }, 500);
+  const r2 = getR2(env);
   const kv = getKV(env);
   const creds = getThumbCreds(env, db);
-  if (!kv && (!creds.url || !creds.tok)) {
+  if (!r2 && !kv && (!creds.url || !creds.tok)) {
     return J({ error: 'Neither Cloudflare KV nor Upstash Redis is configured.', upstashError: true }, 503);
   }
 
