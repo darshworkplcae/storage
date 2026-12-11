@@ -1989,31 +1989,43 @@ async function hThumb(req,env,gId){
   }
 
   let gResp = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(gId)}?fields=id,name,mimeType,thumbnailLink,hasThumbnail&supportsAllDrives=true`,{
-    headers:{Authorization:`Bearer ${at}`}
+    headers:{Authorization:`Bearer ${at}`},
+    signal: AbortSignal.timeout(6000)
   }).catch(() => ({ ok: false, status: 500 }));
 
   if(gResp.status === 401){
     try {
       at = await gAT(env, drv.encToken, true);
       gResp = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(gId)}?fields=id,name,mimeType,thumbnailLink,hasThumbnail&supportsAllDrives=true`,{
-        headers:{Authorization:`Bearer ${at}`}
+        headers:{Authorization:`Bearer ${at}`},
+        signal: AbortSignal.timeout(6000)
       }).catch(() => ({ ok: false, status: 500 }));
     } catch(e){}
   }
 
   if(!gResp.ok){
+    if (kvFallbackDataUrl) {
+      const decoded = dataUrlToBytes(kvFallbackDataUrl);
+      if (decoded && decoded.buf) return new Response(decoded.buf, { status: 200, headers: { ...COR, 'Content-Type': decoded.ct, 'Cache-Control': 'public, max-age=3600' } });
+    }
     return new Response('Thumbnail not available',{status:404,headers:{...COR,'Cache-Control':'no-cache, no-store, must-revalidate'}});
   }
   const gData = await gResp.json().catch(() => ({}));
 
-  // Try Google Drive thumbnail link with auth header, and fallback without auth header
+  // Try Google CDN unauthenticated first (fast!), then Bearer auth fallback, and step down size if CDN rejects s2048
   if(gData.thumbnailLink){
-    const highResThumb = gData.thumbnailLink.replace(/=s\d+.*$/, '=' + reqSz);
-    let tResp = await fetch(highResThumb, {
-      headers: { Authorization: `Bearer ${at}` }
-    }).catch(() => ({ ok: false }));
-    if(!tResp.ok){
-      tResp = await fetch(highResThumb).catch(() => ({ ok: false }));
+    const candidates = [
+      gData.thumbnailLink.replace(/=s\d+.*$/, '=' + reqSz),
+      gData.thumbnailLink.replace(/=s\d+.*$/, '=s1024'),
+      gData.thumbnailLink
+    ];
+    let tResp = { ok: false };
+    for (const cUrl of Array.from(new Set(candidates))) {
+      tResp = await fetch(cUrl, { signal: AbortSignal.timeout(6000) }).catch(() => ({ ok: false, status: 0 }));
+      if (!tResp.ok && (tResp.status === 401 || tResp.status === 403 || tResp.status === 0)) {
+        tResp = await fetch(cUrl, { headers: { Authorization: `Bearer ${at}` }, signal: AbortSignal.timeout(6000) }).catch(() => ({ ok: false }));
+      }
+      if (tResp.ok) break;
     }
     if(tResp.ok){
       const buf = await tResp.arrayBuffer();
@@ -2087,6 +2099,7 @@ async function hThumb(req,env,gId){
   return new Response('Thumbnail not available',{status:404,headers:{...COR,'Cache-Control':'no-cache, no-store, must-revalidate'}});
 }
 
+const _memPublicFiles = new Set();
 async function hMakeFilePublic(req, env) {
   const url = new URL(req.url);
   const body = await req.json().catch(() => ({}));
@@ -2094,7 +2107,7 @@ async function hMakeFilePublic(req, env) {
   if (!gId) return J({ error: 'googleFileId required' }, 400);
 
   let ses = await vSes(req, env, null);
-  const db = await uGet(env, 'td:db');
+  const db = await uGet(env, 'td:db', true);
   if (!db) return J({ error: 'DB error' }, 500);
   const fileObj = (db.files || []).find(f => f.googleFileId === gId);
 
@@ -2118,6 +2131,10 @@ async function hMakeFilePublic(req, env) {
   if (!drv || !drv.encToken) return J({ error: 'Drive not found' }, 404);
   if (!ses && drv.passwordHash && !await vDriveToken(req, env, drv.id)) {
     return J({ error: 'Drive is locked by password' }, 403);
+  }
+
+  if (_memPublicFiles.has(gId)) {
+    return J({ ok: true, cached: true });
   }
 
   let at = await gAT(env, drv.encToken).catch(() => null);
@@ -2148,6 +2165,8 @@ async function hMakeFilePublic(req, env) {
     const errTxt = pRes.text ? await pRes.text().catch(() => '') : (pRes._err || '');
     return J({ ok: false, error: 'Google Drive blocked public link permission: ' + errTxt.slice(0, 120) }, 200);
   }
+  if (_memPublicFiles.size > 500) _memPublicFiles.clear();
+  _memPublicFiles.add(gId);
   return J({ ok: true });
 }
 

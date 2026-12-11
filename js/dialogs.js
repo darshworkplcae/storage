@@ -2270,7 +2270,14 @@ async function openMedia(fileLocalId) {
   var ov = document.createElement('div');
   ov.className = 'media-ov';
 
-  var _useCloudStreamForCurrent = false;
+  var _isSafariBrowser = /^((?!chrome|android|crios|fxios|edgios).)*safari/i.test(navigator.userAgent || '');
+  function prefersCloudPlayer(file) {
+    return !_isSafariBrowser && /\.(mov|mkv|avi|wmv|flv|3gp|3g2|m2ts|ts|vob|rmvb|divx|asf|f4v)$/i.test((file && file.name) || '');
+  }
+  if (!window._madePublicCache) window._madePublicCache = new Set();
+
+  var _useCloudStreamForCurrent = prefersCloudPlayer(allContextFiles[curIdx]);
+  var _forceOriginalImgForCurrent = false;
   var _slideshowTimer = null;
   var _isSlideshow = false;
   var _videoStallTimer = null;
@@ -2294,9 +2301,17 @@ async function openMedia(fileLocalId) {
     var gPreviewUrl = 'https://drive.google.com/file/d/' + encodeURIComponent(curFile.googleFileId) + '/preview';
     var cfg = ftCfg(curFile.name, curFile.mimeType);
     var isHeic = /\.(heic|heif|raw|dng|cr2|nef|arw|orf|sr2|tiff?)$/i.test(curFile.name) || (curFile.mimeType && (curFile.mimeType.toLowerCase().includes('heic') || curFile.mimeType.toLowerCase().includes('heif')));
+    var isLargePhoto = !isHeic && cfg.cat === 'image' && (curFile.size || 0) > 1800000;
+    var useFastHdImg = isHeic || (isLargePhoto && !_forceOriginalImgForCurrent);
     var isPdf = /\.pdf$/i.test(curFile.name) || (curFile.mimeType && curFile.mimeType.toLowerCase().includes('pdf'));
     var isDoc = cfg.cat === 'doc' || /\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|txt|csv|rtf|json|html|xml|log|md|py|js|css)$/i.test(curFile.name);
-    var displayImgUrl = isHeic ? (mediaUrl + '&thumb=1&sz=s2048') : mediaUrl;
+    var displayImgUrl = useFastHdImg ? (mediaUrl + '&thumb=1&sz=s1600') : mediaUrl;
+
+    var pk = (driveId || '') + ':' + (curFile.folderId || _folderId || 'root');
+    var cachedThumb = (window._folderThumbCache && window._folderThumbCache[pk] && window._folderThumbCache[pk][curFile.googleFileId]) || null;
+    if (!cachedThumb && curFile.googleFileId) {
+      try { cachedThumb = localStorage.getItem('td_ithumb_' + curFile.googleFileId) || localStorage.getItem('td_vthumb_' + curFile.googleFileId) || null; } catch(e) {}
+    }
 
     if (cfg.cat !== 'image' && _isSlideshow) {
       _isSlideshow = false;
@@ -2313,7 +2328,8 @@ async function openMedia(fileLocalId) {
           var adjDId = adjF.driveId || _driveId || '';
           var adjUrl = getFileDownloadUrl(adjF.googleFileId, adjDId, true);
           var isAdjHeic = /\.(heic|heif|raw|dng|cr2|nef|arw|orf|sr2|tiff?)$/i.test(adjF.name) || (adjF.mimeType && adjF.mimeType.toLowerCase().includes('heic'));
-          var pSrc = isAdjHeic ? (adjUrl + '&thumb=1&sz=s2048') : adjUrl;
+          var isAdjFast = isAdjHeic || ((adjF.size || 0) > 1800000);
+          var pSrc = isAdjFast ? (adjUrl + '&thumb=1&sz=s1600') : adjUrl;
           var pImg = new Image();
           pImg.src = pSrc;
         }
@@ -2327,6 +2343,10 @@ async function openMedia(fileLocalId) {
 
     var prevBtnHtml = allContextFiles.length > 1 ? '<button class="media-nav-btn media-prev" title="Previous File (Left Arrow)" style="' + (curIdx <= 0 ? 'display:none;' : '') + '" onclick="window._mediaNavPrev()"><i class="fas fa-chevron-left"></i></button>' : '';
     var nextBtnHtml = allContextFiles.length > 1 ? '<button class="media-nav-btn media-next" title="Next File (Right Arrow)" style="' + (curIdx >= allContextFiles.length - 1 ? 'display:none;' : '') + '" onclick="window._mediaNavNext()"><i class="fas fa-chevron-right"></i></button>' : '';
+
+    var origImgBtnHtml = (isLargePhoto && !_forceOriginalImgForCurrent)
+      ? '<button class="btn-ghost xs" onclick="window._loadOriginalPhoto()" style="color:#ffd60a;border:1px solid rgba(255,214,10,0.35);border-radius:20px;padding:3px 10px;font-size:0.75rem;cursor:pointer;display:inline-flex;align-items:center;gap:5px" title="Load full raw original photo (' + formatBytes(curFile.size) + ')"><i class="fas fa-expand"></i> Full (' + formatBytes(curFile.size) + ')</button>'
+      : '';
 
     var imgFilesCount = allContextFiles.filter(function(x) { return ftCfg(x.name, x.mimeType).cat === 'image'; }).length;
     var slideshowBtnHtml = (cfg.cat === 'image' && imgFilesCount >= 2)
@@ -2344,8 +2364,9 @@ async function openMedia(fileLocalId) {
 
     var bodyContent = '';
     if (cfg.cat === 'image') {
-      var imgFallback2 = isHeic ? (mediaUrl + '&thumb=1&sz=s1200') : (mediaUrl + '&thumb=1&sz=s2048');
-      bodyContent = '<img class="media-img" id="mediaMainImg" src="' + displayImgUrl + '" alt="' + esc(curFile.name) + '" data-fb1="' + imgFallback2 + '" data-fb2="' + mediaUrl + '" onload="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" onerror="window._handleImgError(this)" oncontextmenu="' + (!canDownload ? 'return false;' : '') + '">' +
+      var imgFallback2 = useFastHdImg ? (mediaUrl + '&thumb=1&sz=s1024') : (mediaUrl + '&thumb=1&sz=s1600');
+      var instantBgStyle = cachedThumb ? ' style="background-image:url(\'' + cachedThumb + '\');background-size:contain;background-repeat:no-repeat;background-position:center;min-width:220px;min-height:220px"' : '';
+      bodyContent = '<img class="media-img" id="mediaMainImg"' + instantBgStyle + ' src="' + displayImgUrl + '" alt="' + esc(curFile.name) + '" data-fb1="' + imgFallback2 + '" data-fb2="' + mediaUrl + '" onload="this.style.backgroundImage=\'none\';var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" onerror="window._handleImgError(this)" oncontextmenu="' + (!canDownload ? 'return false;' : '') + '">' +
         '<div id="imgErrorFallback" style="display:none;text-align:center;padding:2rem;background:rgba(255,255,255,0.04);border:1px solid var(--border);border-radius:14px;max-width:420px">' +
         '<i class="fas fa-image" style="font-size:2.5rem;color:#ff9f0a;margin-bottom:.75rem"></i>' +
         '<div style="font-weight:700;color:var(--text1);margin-bottom:.4rem">' + esc(curFile.name) + '</div>' +
@@ -2356,15 +2377,16 @@ async function openMedia(fileLocalId) {
       if (_useCloudStreamForCurrent) {
         bodyContent = '<div class="media-video-container" style="position:relative;width:100%;max-width:1000px;display:flex;flex-direction:column;align-items:center;justify-content:center">' +
           '<div id="cloudPlayerFrameWrap" style="width:100%;height:72vh;border-radius:12px;overflow:hidden;background:#000;display:flex;align-items:center;justify-content:center">' +
-          '<span style="color:var(--text3);font-size:0.82rem"><i class="fas fa-circle-notch fa-spin mr-1"></i> Preparing Google Cloud Player access…</span>' +
+          '<span style="color:var(--text3);font-size:0.82rem"><i class="fas fa-circle-notch fa-spin mr-1"></i> Opening Google Cloud Player (HEVC/MOV)…</span>' +
           '</div>' +
           '<div style="margin-top:10px;font-size:0.75rem;color:var(--text3);display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center">' +
-          '<span>Preview issue?</span> <button onclick="window._toggleFastStream()" class="btn-ghost xs" style="color:#00e5ff"><i class="fas fa-play mr-1"></i> Switch to Direct Video Stream</button>' +
+          '<span>Want direct raw stream?</span> <button onclick="window._toggleFastStream()" class="btn-ghost xs" style="color:#00e5ff"><i class="fas fa-play mr-1"></i> Switch to Direct Video Stream</button>' +
           (canDownload ? '<a href="' + dlUrl + '" class="btn-ghost xs" download><i class="fas fa-download mr-1"></i> Download Video</a>' : '') +
           '</div></div>';
       } else {
+        var vidPosterAttr = cachedThumb ? (' poster="' + cachedThumb + '"') : '';
         bodyContent = '<div class="media-video-container" style="position:relative;width:100%;max-width:1000px;display:flex;flex-direction:column;align-items:center;justify-content:center">' +
-          '<video id="mediaVideoPlayer" class="media-vid" src="' + mediaUrl + '" controls ' + noDlAttrs + ' autoplay playsinline preload="metadata" ' +
+          '<video id="mediaVideoPlayer" class="media-vid" src="' + mediaUrl + '"' + vidPosterAttr + ' controls ' + noDlAttrs + ' autoplay playsinline preload="metadata" ' +
           'onloadedmetadata="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" ' +
           'onloadeddata="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" ' +
           'oncanplay="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" ' +
@@ -2406,13 +2428,15 @@ async function openMedia(fileLocalId) {
         '</div></div>';
     }
 
+    var hideInitialSpinner = (cfg.cat === 'other') || (cfg.cat === 'image' && !!cachedThumb);
     ov.innerHTML = '<div class="media-hd">' +
       '<div class="media-title">' +
       '<i class="fas ' + cfg.icon + '" style="color:' + cfg.col + '"></i> ' +
-      '<span class="truncate" style="max-width:calc(100vw - 340px)">' + esc(curFile.name) + '</span>' +
+      '<span class="truncate" style="max-width:calc(100vw - 360px)">' + esc(curFile.name) + '</span>' +
       counterHtml +
       '</div>' +
       '<div style="display:flex;gap:.5rem;align-items:center">' +
+      origImgBtnHtml +
       slideshowBtnHtml +
       streamToggleBtnHtml +
       dlBtnHtml +
@@ -2420,7 +2444,7 @@ async function openMedia(fileLocalId) {
       '</div></div>' +
       '<div class="media-body" style="position:relative">' +
       prevBtnHtml +
-      '<div id="mediaLoadingSpinner" style="' + (cfg.cat === 'other' ? 'display:none;' : 'display:flex;') + 'position:absolute;inset:0;align-items:center;justify-content:center;pointer-events:none;z-index:10;transition:opacity 0.2s">' +
+      '<div id="mediaLoadingSpinner" style="' + (hideInitialSpinner ? 'display:none;' : 'display:flex;') + 'position:absolute;inset:0;align-items:center;justify-content:center;pointer-events:none;z-index:10;transition:opacity 0.2s">' +
       '<div style="background:rgba(0,0,0,0.65);border:1px solid rgba(255,255,255,0.12);padding:10px 16px;border-radius:30px;display:flex;align-items:center;gap:8px;backdrop-filter:blur(8px)">' +
       '<i class="fas fa-circle-notch fa-spin" style="color:var(--primary);font-size:1rem"></i>' +
       '<span style="font-size:0.78rem;color:var(--text2);font-weight:600">Loading…</span>' +
@@ -2436,8 +2460,13 @@ async function openMedia(fileLocalId) {
         if (!document.body.contains(ov) || !wrap || !wrap.isConnected) return;
         wrap.innerHTML = '<iframe id="mediaIframePlayer" src="' + gPreviewUrl + '" onload="var s=document.getElementById(\'mediaLoadingSpinner\');if(s)s.style.display=\'none\';" style="width:100%;height:100%;border:none;border-radius:12px" allow="autoplay; encrypted-media" allowfullscreen></iframe>';
       };
-      if (typeof apiMakeFilePublic === 'function') {
-        apiMakeFilePublic(curFile.googleFileId, driveId).then(injectFrame).catch(injectFrame);
+      if (window._madePublicCache.has(curFile.googleFileId)) {
+        injectFrame();
+      } else if (typeof apiMakeFilePublic === 'function') {
+        apiMakeFilePublic(curFile.googleFileId, driveId).then(function(r) {
+          if (r && r.ok) window._madePublicCache.add(curFile.googleFileId);
+          injectFrame();
+        }).catch(injectFrame);
       } else {
         injectFrame();
       }
@@ -2458,6 +2487,11 @@ async function openMedia(fileLocalId) {
       }, 5500);
     }
   }
+
+  window._loadOriginalPhoto = function() {
+    _forceOriginalImgForCurrent = true;
+    renderCurrentFile(curIdx);
+  };
 
   window._handleImgError = function(img) {
     var step = parseInt(img.dataset.errStep || '0', 10);
@@ -2523,13 +2557,15 @@ async function openMedia(fileLocalId) {
 
   window._mediaNavPrev = function() {
     if (curIdx > 0) {
-      _useCloudStreamForCurrent = false;
+      _forceOriginalImgForCurrent = false;
+      _useCloudStreamForCurrent = prefersCloudPlayer(allContextFiles[curIdx - 1]);
       renderCurrentFile(curIdx - 1);
     }
   };
   window._mediaNavNext = function() {
     if (curIdx < allContextFiles.length - 1) {
-      _useCloudStreamForCurrent = false;
+      _forceOriginalImgForCurrent = false;
+      _useCloudStreamForCurrent = prefersCloudPlayer(allContextFiles[curIdx + 1]);
       renderCurrentFile(curIdx + 1);
     }
   };

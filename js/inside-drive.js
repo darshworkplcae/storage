@@ -488,6 +488,11 @@
     var gPreviewUrl = 'https://drive.google.com/file/d/' + encodeURIComponent(fileId) + '/preview';
     var cfg = (typeof ftCfg === 'function') ? ftCfg(fileName, mimeType) : { icon: 'fa-file', col: '#9ca3af', cat: 'file' };
     var isRawImg = /\.(heic|heif|raw|dng|cr2|nef|arw|orf|sr2|tiff?)$/i.test(fileName || '') || (mimeType && (mimeType.toLowerCase().includes('heic') || mimeType.toLowerCase().includes('heif')));
+    var _isSafari = /^((?!chrome|android|crios|fxios|edgios).)*safari/i.test(navigator.userAgent || '');
+    if (useCloud === undefined && cfg.cat === 'video' && !_isSafari && /\.(mov|mkv|avi|wmv|flv|3gp|3g2|m2ts|ts|vob|rmvb|divx|asf|f4v)$/i.test(fileName || '')) {
+      useCloud = true;
+    }
+    if (!window._madePublicCache) window._madePublicCache = new Set();
 
     var existingOv = document.querySelector('.media-ov');
     if (existingOv) existingOv.remove();
@@ -497,8 +502,8 @@
 
     var bodyHtml = '';
     if (cfg.cat === 'image') {
-      var primaryImg = isRawImg ? (getRawThumbUrl(fileId, activeDriveId) + '&sz=s2048') : mediaUrl;
-      var fbImg1 = getRawThumbUrl(fileId, activeDriveId) + '&sz=s1200';
+      var primaryImg = isRawImg ? (getRawThumbUrl(fileId, activeDriveId) + '&sz=s1600') : mediaUrl;
+      var fbImg1 = getRawThumbUrl(fileId, activeDriveId) + '&sz=s1024';
       bodyHtml = `
         <img class="media-img" src="${primaryImg}" alt="${_esc(fileName)}"
           onload="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';"
@@ -609,8 +614,13 @@
         if (!document.body.contains(ov) || !wrap || !wrap.isConnected) return;
         wrap.innerHTML = `<iframe src="${gPreviewUrl}" onload="var s=document.getElementById('mediaLoadingSpinner');if(s)s.style.display='none';" style="width:100%;height:100%;border:none" allow="autoplay; encrypted-media" allowfullscreen></iframe>`;
       };
-      if (typeof apiMakeFilePublic === 'function') {
-        apiMakeFilePublic(fileId, activeDriveId).then(injectFrame).catch(injectFrame);
+      if (window._madePublicCache.has(fileId)) {
+        injectFrame();
+      } else if (typeof apiMakeFilePublic === 'function') {
+        apiMakeFilePublic(fileId, activeDriveId).then(function(r) {
+          if (r && r.ok) window._madePublicCache.add(fileId);
+          injectFrame();
+        }).catch(injectFrame);
       } else {
         injectFrame();
       }
